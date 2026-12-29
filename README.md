@@ -27,11 +27,15 @@ Open the menu next to **Ollie** in Camp Team and choose chat. Start with a reque
 
 An approval and its unique key are saved before submission. If you see **Checking**, use **Check status** or **Check delivery**. These checks only read the existing request’s status. If a receipt is missing, verify the original campaign or conversation in S’more. Keep the queue file intact while any result is uncertain.
 
+If Ollie disconnects, the Camp inbox stays read-only until Ollie reconnects and loads the saved approvals. A failed delivery check leaves that reply pending while other conversations continue to update. If S’more reports that a conversation changed, refresh it and review the latest message before replying.
+
+If S’more refuses a request because of a sending window, limit or expired approval, wait for the restriction to clear or renew the approval in S’more. Ask Ollie to prepare the affected leads or sequence again. Check the new review and confirm it explicitly. Refreshing alone never resubmits a request.
+
 **Learn from confirmed sends** starts off. When enabled, the confirmation explains which text will count. S’more uses the final, approved text and relevant signal or conversation context only after delivery is confirmed. Drafts, automatic template messages and uncertain deliveries do not count. If S’more doesn’t report a confirmed count for your sender, learning stays inactive and you can still review and send ordinary messages. Personalization starts at 100 confirmed sends by default. Only you can change the active threshold in **Settings**. Use any positive whole number. Ollie can record a preference in the playbook without changing this setting. Turning learning off stops new contributions and personalized drafting.
 
 The plugin calls `https://app.makesmores.com/api/v1/mcp` with a workspace-bound OAuth grant. The OS keychain entry is `smore.oauth.smore-linkedin`. **Switch workspace** opens Camp’s workspace chooser. Changing accounts, switching workspaces or signing out of Camp disconnects the previous grant. Approve access again if prompted. **Sign out** in the LinkedIn panel disconnects Ollie and removes the local grant. If prompted, finish revoking access under **S’more Settings → Connections → MCP and API**. Check **Automations** if Camp cannot confirm that a scheduled routine paused.
 
-Keep Ollie’s folder private. Its playbook and `.opencode/smore-linkedin-icp.json`, `.opencode/smore-linkedin-queue.json` and `.opencode/smore-linkedin-settings.json` contain plaintext targeting, prospects, messages, approval records and preferences. Keep these out of version control. The sidebar separates data by workspace, directory and session. Without the Camp connector it uses the current local session’s folder.
+Keep Ollie’s folder private. Its playbook and `.opencode/smore-linkedin-icp.json`, `.opencode/smore-linkedin-queue.json` and `.opencode/smore-linkedin-settings.json` contain plaintext targeting, prospects, messages, approval records and preferences. Keep these out of version control. The sidebar separates data by workspace, directory and session. A standalone installation outside Camp uses the current local session’s folder.
 
 ## Development
 

@@ -4,11 +4,11 @@ import type { Receipt, Settings } from "./types"
 
 export type Input = Record<string, unknown>
 export type ICP = { connection_id: string; icp: string; signals: string[]; sequence_preferences: string; threshold?: number }
-export type Card = EnrollmentRow & { connection_id: string; state: RowResult["state"] | "new"; detail: string; key?: string }
+export type Card = EnrollmentRow & { connection_id: string; state: RowResult["state"] | "new"; detail: string; key?: string; restage?: true }
 type Enrollment = { key: string; sender_urn: string; request: Input; ids: string[] }
 export type Activation = {
   revision: number; sender: string; review: SequenceReview; state: "new" | SequenceResult["state"]
-  detail: string; key?: string; request?: Input
+  detail: string; key?: string; request?: Input; restage?: true
 }
 export type Reply = { key: string; args: ReplyArgs; receipt: Receipt }
 export type Queue = { cards: Card[]; activations: Activation[]; replies: Reply[]; enrollments: Enrollment[] }
@@ -71,6 +71,7 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
     const saved = linked.get(c?.row_id)
     if (!cited(c) || !text(c.row_id) || ids.has(c.row_id) || !text(c.connection_id) || typeof c.detail !== "string" ||
         !["new", "enrolled", "skipped", "blocked", "checking"].includes(c.state) || c.key !== saved?.key ||
+        (c.restage !== undefined && (c.restage !== true || c.state !== "blocked")) ||
         (saved && !exactRow(c, saved.request, saved.row)) ||
         (c.state === "new" && c.key) || (!c.key && !["new", "skipped"].includes(c.state))) return false
     ids.add(c.row_id)
@@ -84,6 +85,7 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
         !Array.isArray(a.review.steps) || !a.review.steps.length || new Set(a.review.steps).size !== a.review.steps.length ||
         !a.review.steps.every(s => steps.includes(s) && text(a.review.templates?.[s]) && text(a.review.previews?.[s])) ||
         !["new", "checking", "blocked", "applied"].includes(a.state) ||
+        (a.restage !== undefined && (a.restage !== true || a.state !== "blocked")) ||
         (a.state === "new" ? a.key !== undefined || a.request !== undefined :
           !a.key || !unique(a.key) || !record(a.request) || !exactActivation(a, a.request))) return false
     const id = JSON.stringify([a.sender, a.revision])
@@ -133,6 +135,7 @@ export function settleRows(q: Queue, key: string, results: RowResult[]) {
     if (r) {
       c.state = r.state
       c.detail = r.detail
+      if (r.state === "blocked" && r.restage) c.restage = true
     }
   }
 }

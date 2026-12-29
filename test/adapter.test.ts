@@ -400,6 +400,34 @@ test("each additional chunk checks for intervening workspace outreach before sav
   assert.equal(f.settled.get("changed:1")?.length, 100)
 })
 
+test("learning follows the verified sender before every chunk and cannot turn on mid-approval", async () => {
+  for (const count of [undefined, -1, "7", 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const f = fixture()
+    f.sender.confirmed_linkedin_sends_count = 0
+    const review = await reviewEnrollment(f.api, connection_id, leads(201), { learning: true })
+    assert.equal(review.learning, true)
+    await submitEnrollment(f.api, review, "change", f.persist, async (key, rows) => {
+      await f.settle(key, rows)
+      const current = key === "change:1" ? count : 1
+      f.tools.smore_list_linkedin_connections = () => ({ connections: [{ ...f.sender, confirmed_linkedin_sends_count: current }] })
+    })
+    assert.equal(f.writes.length, 3)
+    for (const [i, write] of f.writes.entries()) {
+      assert.deepEqual(write.args, f.saved.get(`change:${i + 1}`))
+      for (const row of write.args.rows as Data[]) {
+        assert.equal(Object.hasOwn(row, "voice_confirmation"), i === 0)
+        assert.equal(Object.hasOwn(row, "signal_context"), i === 0)
+      }
+    }
+    f.tools.smore_list_linkedin_connections = () => ({ connections: [{ ...f.sender, confirmed_linkedin_sends_count: count }] })
+    const inactive = await reviewEnrollment(f.api, connection_id, [lead("different")], { learning: true })
+    assert.equal(inactive.learning, false)
+    f.tools.smore_list_linkedin_connections = () => ({ connections: [f.sender] })
+    await submitEnrollment(f.api, inactive, "returned", f.persist, f.settle)
+    assert.doesNotMatch(JSON.stringify(f.writes.at(-1)), /voice_confirmation|signal_context/)
+  }
+})
+
 test("an existing approved batch verifies the original people and uses only create’s supported fields", async () => {
   const f = fixture(), input = leads(2)
   input[0].first_message = "Welcome."

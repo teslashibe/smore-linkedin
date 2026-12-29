@@ -278,6 +278,7 @@ export async function markConversation(api: Contract, row: Conversation, mark: C
 
 const refusals: Record<string, string> = {
   duplicate_reply: "This reply was already approved for that message. Check its delivery in S’more.",
+  conversation_changed: "The conversation changed. Refresh it and review the latest message before replying.",
   additional_message_unanswered: "A follow-up is already pending or unanswered. Wait for this person to reply.",
   outside_window: "This is outside the sender’s working hours. Check the next sending window in S’more.",
   weekly_invitation_limit: "This sender has reached the weekly invitation limit. Wait for more invitations to become available.",

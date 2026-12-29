@@ -18,6 +18,7 @@ interface Channel {
 export interface Target {
   queue: ReturnType<typeof QueueStore>
   saveICP(input: ICP): Promise<void>
+  refreshCount(): Promise<number | undefined>
   sender(): (Sender & { confirmed_linkedin_sends_count?: number }) | undefined
   drafts: Map<string, PendingDraft>
   settings: Settings
@@ -78,7 +79,13 @@ async function suggestion(api: Contract, local: Target, pending: PendingDraft, u
     if (!writing) {
       if (pending.reading) throw new Refusal("activity_conflict")
       pending.reading = true
-      try { writing = await api.call<Writing>("smore_get_draft", { draft_id: id }) }
+      try {
+        if (pending.threshold !== undefined) {
+          await local.refreshCount()
+          verifyDraft(local, pending)
+        }
+        writing = await api.call<Writing>("smore_get_draft", { draft_id: id })
+      }
       finally { pending.reading = false }
       verifyDraft(local, pending)
     }
@@ -120,12 +127,19 @@ async function draft(api: Contract, args: Input, local: Target, resume: boolean)
   if (args.sender_urn !== undefined && (!local.settings.learningEnabled || !sender || args.sender_urn !== sender.member_urn)) {
     throw new Refusal("account_forbidden")
   }
-  if (local.settings.learningEnabled && sender && (sender.confirmed_linkedin_sends_count ?? 0) >= local.settings.learningThreshold) {
-    input.sender_urn = sender.member_urn
-    input.learning_threshold = local.settings.learningThreshold
-  }
   if (!text(input.idempotency_key) || (input.type !== "invite" && input.type !== "message")) throw new Refusal("invalid_request")
   const drafts = local.drafts
+  const threshold = local.settings.learningThreshold
+  if (local.settings.learningEnabled && sender && (sender.confirmed_linkedin_sends_count ?? 0) >= threshold) {
+    const count = await local.refreshCount()
+    if (drafts !== local.drafts || !local.settings.learningEnabled || threshold !== local.settings.learningThreshold) {
+      throw new Refusal("account_forbidden")
+    }
+    if (count !== undefined && count >= threshold) {
+      input.sender_urn = sender.member_urn
+      input.learning_threshold = threshold
+    }
+  }
   const initial = await api.call<Writing>("smore_draft_linkedin_message", input, input.idempotency_key)
   if (!text(initial?.draft_id) || drafts !== local.drafts) throw new Refusal("invalid_response")
   const pending = { id: initial.draft_id, type: input.type, state: initial.state, after: 0,
@@ -143,6 +157,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
   const sessions = ctx.GetService("Sessions")
   const pending = new Map<string, { generation: number; answer?: string; expiry: TaskHandle }>()
   let binding = ""
+  let epoch = 0
   let evidence = Evidence()
   let previewPerson = ""
   let disposed = false
@@ -153,8 +168,9 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       throw new Refusal("signed_out")
     }
     const generation = camp.Generation()
+    const connection = epoch
     const member = () => {
-      if (!current() || disposed || camp.Generation() !== generation || camp.Get()?.session() !== sessionId) return false
+      if (disposed || connection !== epoch || !current() || camp.Generation() !== generation || camp.Get()?.session() !== sessionId) return false
       const active = sessions.Get(sessionId, "local")
       return !active || (active.directory === directory && !active.parentId && active.serverId === "local" &&
         active.agent === "camp-team-" + sessionId.slice("ses_camp_team_".length).replace(/_ollie$/, "-ollie"))
@@ -239,7 +255,9 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       await local.queue.update(q => {
         check()
         if (local.sender()?.connection_id !== id) throw new Refusal("connection_required")
-        const known = new Set(q.cards.map(c => profile(c.profile_url)))
+        const sender = local.sender()?.member_urn
+        const refused = new Set(q.enrollments.filter(e => e.sender_urn === sender && e.request.connection_id === id).map(e => e.key))
+        const known = new Set(q.cards.filter(c => !c.restage || !c.key || !refused.has(c.key)).map(c => profile(c.profile_url)))
         for (const row of rows) {
           const key = profile(row.profile_url)
           if (known.has(key)) continue
@@ -256,8 +274,9 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       await local.queue.update(q => {
         check()
         if (local.sender()?.connection_id !== id) throw new Refusal("connection_required")
-        if (q.activations.some(a => a.sender === id && a.revision === revision)) throw new Refusal("revision_conflict")
-        q.activations = q.activations.filter(a => a.sender !== id || a.state !== "new")
+        const prior = q.activations.find(a => a.sender === id && a.revision === revision)
+        if (prior && (!prior.restage || prior.review.sender.member_urn !== review.sender.member_urn)) throw new Refusal("revision_conflict")
+        q.activations = q.activations.filter(a => a !== prior && (a.sender !== id || a.state !== "new"))
         q.activations.unshift({ sender: id, revision, review, state: "new", detail: "" })
       })
       return { staged: true, defaults_revision: revision }
@@ -270,6 +289,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
     pending.delete(id)
   }
   function disconnect() {
+    epoch++
     for (const id of pending.keys()) remove(id)
     binding = ""
     previewPerson = ""

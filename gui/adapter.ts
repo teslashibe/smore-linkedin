@@ -45,7 +45,8 @@ export type EnrollmentReview = {
   existingBatch?: Batch
 }
 
-export type RowResult = { row_id: string; state: "enrolled" | "skipped" | "blocked" | "checking"; detail: string }
+type Outcome = { detail: string; restage?: true }
+export type RowResult = Outcome & { row_id: string; state: "enrolled" | "skipped" | "blocked" | "checking" }
 
 function record(value: unknown): value is Data {
   return !!value && typeof value === "object" && !Array.isArray(value)
@@ -193,12 +194,17 @@ export function confirmedCount(connections: unknown, connectionId: string): numb
   return integer(count, 0) ? count : 0
 }
 
-export async function senderFor(api: Contract, connection_id: string): Promise<Sender> {
+export async function readSender(api: Contract, connection_id: string) {
   const row = connection(await api.call("smore_list_linkedin_connections", {}), connection_id)
   if (row?.status !== "connected" || row.can_send !== true || !text(row.member_urn)) {
     throw new Error("Choose a connected LinkedIn sender that can send.")
   }
-  return { connection_id, member_urn: row.member_urn, display_name: text(row.display_name) ? row.display_name : row.member_urn }
+  const sender = { connection_id, member_urn: row.member_urn, display_name: text(row.display_name) ? row.display_name : row.member_urn }
+  return { sender, learningAvailable: integer(row.confirmed_linkedin_sends_count, 0) }
+}
+
+export async function senderFor(api: Contract, connection_id: string): Promise<Sender> {
+  return (await readSender(api, connection_id)).sender
 }
 
 async function policyFor(api: Contract, sender: Sender): Promise<Policy> {
@@ -294,7 +300,7 @@ export async function reviewEnrollment(api: Contract, connectionId: string, rows
     return { row_id, profile_url, name, ...(!existingBatch && first_name && { first_name }), headline, company, signal_type, signal_summary, source_url, observed_at,
       invitation_note, first_message }
   })
-  const sender = await senderFor(api, connectionId)
+  const { sender, learningAvailable } = await readSender(api, connectionId)
   const [policy, campaign, selection] = await Promise.all([
     policyFor(api, sender), campaignFor(api, sender),
     existingBatch ? { rows: candidates, skipped: [] } : dedupe(api, candidates),
@@ -305,7 +311,7 @@ export async function reviewEnrollment(api: Contract, connectionId: string, rows
   }
   if (existingBatch) await checkBatch(api, sender, existingBatch, selection.rows)
   const learningRowIds = selected && selection.rows.map(row => row.row_id).filter(id => selected.has(id))
-  const learning = optIn && (!learningRowIds || learningRowIds.length > 0)
+  const learning = optIn && learningAvailable && (!learningRowIds || learningRowIds.length > 0)
   return remember(api, { sender, policy, campaign, ...selection, track_until, learning,
     ...(learningRowIds && { learningRowIds }), ...(existingBatch && { existingBatch }) })
 }
@@ -361,7 +367,7 @@ function enrollmentChunks(review: EnrollmentReview, baseKey: string) {
 }
 
 async function recheckEnrollment(api: Contract, review: EnrollmentReview, revision: number, rows: EnrollmentRow[], first: boolean) {
-  const sender = await senderFor(api, review.sender.connection_id)
+  const { sender, learningAvailable } = await readSender(api, review.sender.connection_id)
   const [policy, campaign] = await Promise.all([policyFor(api, sender), campaignFor(api, sender)])
   if (JSON.stringify(sender) !== JSON.stringify(review.sender) || JSON.stringify(policy) !== JSON.stringify(review.policy) ||
       JSON.stringify(campaign) !== JSON.stringify({ ...review.campaign, revision })) {
@@ -372,23 +378,27 @@ async function recheckEnrollment(api: Contract, review: EnrollmentReview, revisi
     throw new Error("A recipient is already in LinkedIn People. Review the selection again.")
   }
   checkTracking(review.track_until)
+  return learningAvailable
 }
 
-function refusal(error: unknown) {
-  const code = record(error) ? error.code ?? error.message : error
+function refusal(error: unknown): Outcome | undefined {
+  const code = record(error) ? error.code : undefined
+  const restage = (detail: string): Outcome => ({ detail: `${detail} Ask Ollie to prepare a new review when ready.`, restage: true })
   switch (code) {
     case "missing_scope":
-    case "insufficient_scope": return "Sign in again and allow LinkedIn access."
-    case "account_forbidden": return "Choose a LinkedIn sender you can use."
-    case "weekly_invitation_limit": return "This sender has reached the weekly invitation limit."
-    case "monthly_invitation_limit": return "This sender has reached the monthly invitation limit."
-    case "daily_invitation_number": return "This sender has used today’s invitation allowance."
-    case "daily_limit": return "This sender has used today’s request allowance."
-    case "sender_paused": return "Sending is paused for this LinkedIn sender."
-    case "activity_disabled": return "Check LinkedIn monitoring for this sender in S’more."
-    case "outreach_disabled": return "LinkedIn outreach is disabled for this workspace."
-    case "outside_window": return "This is outside the sender’s working hours."
-    case "ended_approval": return "The LinkedIn approval ended. Review it in S’more."
+    case "insufficient_scope": return { detail: "Sign in again and allow LinkedIn access." }
+    case "account_forbidden": return { detail: "Choose a LinkedIn sender you can use." }
+    case "weekly_invitation_limit": return restage("This sender has reached the weekly invitation limit.")
+    case "monthly_invitation_limit": return restage("This sender has reached the monthly invitation limit.")
+    case "daily_invitation_number": return restage("This sender has used today’s invitation allowance.")
+    case "daily_limit": return restage("This sender has used today’s request allowance.")
+    case "sender_paused": return restage("Sending is paused for this LinkedIn sender.")
+    case "activity_disabled": return { detail: "Check LinkedIn monitoring for this sender in S’more." }
+    case "outreach_disabled": return { detail: "LinkedIn outreach is disabled for this workspace." }
+    case "outside_window": return restage("This is outside the sender’s working hours.")
+    case "ended_approval": return restage("The LinkedIn approval ended. Renew it in S’more.")
+    case "revision_conflict": return restage("The saved settings changed.")
+    case "rate_limited": return restage("S’more is limiting requests. Please wait.")
   }
 }
 
@@ -434,8 +444,12 @@ export async function submitEnrollment(api: Contract, review: EnrollmentReview, 
   checkKey(baseKey)
   const results: RowResult[] = []
   const tool = approved.existingBatch ? "smore_create_linkedin_campaign" : "smore_append_linkedin_campaign"
-  for (const { key, revision, rows, exactRequest } of enrollmentChunks(approved, baseKey)) {
-    await recheckEnrollment(api, approved, revision, rows, !results.length)
+  let learning = approved.learning
+  for (const { key, revision, rows, exactRequest: request } of enrollmentChunks(approved, baseKey)) {
+    const available = await recheckEnrollment(api, approved, revision, rows, !results.length)
+    learning = learning && available
+    const exactRequest = approved.learning && !learning ? freeze({ ...request, rows: records(request.rows).map(
+      ({ voice_confirmation, signal_context, ...row }) => row) }) : request
     await persist(key, exactRequest)
     let chunk: RowResult[]
     let stop = false
@@ -444,8 +458,8 @@ export async function submitEnrollment(api: Contract, review: EnrollmentReview, 
       chunk = enrollmentResult(approved, rows, revision, answer)
       stop = chunk.some(row => row.state === "checking")
     } catch (error) {
-      const detail = refusal(error)
-      chunk = rows.map<RowResult>(({ row_id }) => detail ? { row_id, state: "blocked", detail } : checking(row_id))
+      const refused = refusal(error)
+      chunk = rows.map<RowResult>(({ row_id }) => refused ? { row_id, state: "blocked", ...refused } : checking(row_id))
       stop = true
     }
     await settle(key, chunk)
@@ -509,7 +523,7 @@ export type Sequence = {
   templates: Partial<Record<Step, string>>
 }
 export type SequenceReview = Sequence & { sender: Sender; previews: Partial<Record<Step, string>> }
-export type SequenceResult = { state: "applied" | "blocked" | "checking"; detail: string }
+export type SequenceResult = Outcome & { state: "applied" | "blocked" | "checking" }
 
 function stagedSequence(input: Sequence): Sequence {
   if (!integer(input?.defaults_revision) || !text(input.person_id) ||
@@ -624,8 +638,8 @@ export async function applySequence(api: Contract, review: SequenceReview, key: 
       default: return uncertainSequence()
     }
   } catch (error) {
-    const detail = refusal(error)
-    return detail ? { state: "blocked", detail } : uncertainSequence()
+    const refused = refusal(error)
+    return refused ? { state: "blocked", ...refused } : uncertainSequence()
   }
 }
 

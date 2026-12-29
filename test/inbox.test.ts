@@ -759,6 +759,7 @@ test("damaged enrollment links, duplicate approval keys, incomplete activation l
     q => { q.cards[0].source_url = "" }, q => { q.cards[0].key = "different" }, q => { q.cards.length = 0 },
     q => { q.enrollments[0].ids[0] = "other" }, q => { q.enrollments[0].request.idempotency_key = "other" },
     q => { q.enrollments[0].sender_urn = "" },
+    q => { q.cards[0].restage = true }, q => { q.activations[0].restage = true },
     q => { q.enrollments[0].request.connection_id = "other" }, q => { q.cards[0].profile_url = leadCard("other").profile_url },
     q => { q.cards[0].invitation_note += " " }, q => { q.cards[0].first_message += " " },
     q => { q.activations[0].request!.account_ids = ["other"] }, q => { q.activations[0].request!.defaults_revision = 7 },

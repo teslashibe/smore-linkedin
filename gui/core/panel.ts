@@ -17,6 +17,7 @@ export interface Panel {
   authMessage: string
   waiting: boolean
   campWorkspace?: string | null
+  waitingForOllie: boolean
   removalFailed: boolean
   limited: boolean
   workspace: string

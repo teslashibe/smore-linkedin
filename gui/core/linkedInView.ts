@@ -33,6 +33,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
   }
   const locked = (action: Action) => {
     const required = tools[action]
+    if (state.waitingForOllie && (required || ["refresh", "learning", "threshold", "cadence", "microphone"].includes(action))) return true
     if (action === "learning" && !state.settings.learningEnabled && state.sender?.confirmed_linkedin_sends_count === undefined) return true
     return !!state.review || (state.recording ? action !== "dictate" : state.busy || (!!required && !state.tools.has(required)))
   }
@@ -250,6 +251,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
 
   function composer() {
     const { pending, thread, recording } = state
+    if (state.waitingForOllie) return null
     if (pending) return card("pending", [
       title(delivery[pending.receipt.state]), body(pending.args.body),
       note(pending.receipt.detail || "Waiting for delivery confirmation. Check the status before sending again."),
@@ -392,6 +394,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
       row(heading(blueprint.name), live && state.limited ? ui.badge({ text: "Limited access", variant: "warning" }) : null,
         state.busy ? caption("Working…") : null),
       live && state.sender ? caption(`Sender: ${state.sender.display_name}${state.sender.can_send ? "" : " · View only"}`) : null,
+      live && state.waitingForOllie ? notice("Reconnect Ollie in Camp Team to check saved approvals and resume sending.") : null,
       live ? choices("tab", "LinkedIn views", tabs, state.tab, {
         Outreach: fresh, Inbox: inboxCounts(state.conversations)["Waiting on you"],
       }) : null,

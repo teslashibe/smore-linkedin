@@ -227,6 +227,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
   const queue = (): Queue => JSON.parse(read(path("queue"))).sessions[session]
   const draft = { draft_id: "private-draft", type: "invite", platform: "linkedin", state: "queued", poll_after_s: 1 }
   const calls: HttpRequest[] = [], dispatched: Queue[] = [], badges: number[] = [], links: string[] = []
+  const refusals = new Map<string, string>()
   type Args = Record<string, string>
   const responses: Record<string, (args: Args) => unknown> = {
     smore_list_linkedin_connections: () => ({ connections: [sender] }),
@@ -301,6 +302,9 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
       if (req.url.endsWith("/.well-known/oauth-authorization-server")) return { ok: false }
       calls.push(req)
       const { id, params, method } = req.json
+      const code = refusals.get(params.name)
+      if (code) return { status: 200, ok: true, json: { id, jsonrpc: "2.0",
+        result: { isError: true, content: [{ type: "text", text: `${code}: Request refused.` }] } } }
       const result = method === "tools/list" ? { tools } : { structuredContent: await responses[params.name](params.arguments) }
       return { status: 200, ok: true, json: { id, jsonrpc: "2.0", result } }
     } },
@@ -348,7 +352,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     await flush()
   }
   return { ctx, turn, lead, sender, policy, defaults, person_id, queue, path, session, dispatched, badges, links, calls, words, tree, control, press,
-    access, refresh, workspaceId, resource, responses,
+    access, refresh, workspaceId, resource, responses, refusals,
     profile, opened: () => opened, changeAccount: (account: Account | null, notify = true) => {
       channel.account = account
       generation++
@@ -722,6 +726,54 @@ test("a stale preferences file cannot enable learning in memory", () => windowTe
   assert.deepEqual(f.sent("smore_draft_linkedin_message"), [draft])
 }))
 
+test("a stale confirmed count cannot enable learning or personalize a new suggestion", () => windowTest(async f => {
+  f.sender.confirmed_linkedin_sends_count = 100
+  await f.press("tick")
+  await f.press("tab", "Settings")
+  const { confirmed_linkedin_sends_count: _, ...sender } = f.sender
+  const original = f.responses.smore_list_linkedin_connections
+  const unavailable = () => ({ connections: [sender] })
+  f.responses.smore_list_linkedin_connections = unavailable
+  await f.press("learning")
+  assert.equal(f.tree().find(w => w.key === "learning" && w.onChange)?.disabled, true)
+  assert.equal(existsSync(f.path("settings")), false)
+  f.responses.smore_list_linkedin_connections = original
+  await f.press("tab", "Outreach")
+  await f.press("tick")
+  await f.press("tab", "Settings")
+  await f.press("learning")
+  assert.equal(f.control("learning").checked, true)
+  f.responses.smore_list_linkedin_connections = unavailable
+  const draft = { type: "invite", source_text: "Sam, are you hiring?", idempotency_key: "draft-lost-count" }
+  assert.equal((await f.turn("smore_draft_linkedin_message", draft)).value.state, "ready")
+  assert.deepEqual(f.sent("smore_draft_linkedin_message"), [draft])
+  assert.ok(f.words().includes("Learning is unavailable"))
+  assert.equal(f.control("learning").checked, true)
+  await f.press("learning")
+  assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].learningEnabled, false)
+}))
+
+test("a pending personal suggestion stays private if the confirmed count vanishes before polling", () => windowTest(async f => {
+  const tool = "smore_draft_linkedin_message"
+  f.sender.confirmed_linkedin_sends_count = 100
+  await f.press("tick")
+  await f.press("tab", "Settings")
+  await f.press("learning")
+  const receipt = { draft_id: "personal" }
+  const input = { type: "invite", source_text: "Sam, are you hiring?", idempotency_key: "draft-private" }
+  f.responses[tool] = () => ({ ...receipt, platform: "linkedin", type: "invite", state: "queued", poll_after_s: 130 })
+  assert.equal((await f.turn(tool, input)).value.state, "queued")
+  const { confirmed_linkedin_sends_count: _, ...sender } = f.sender
+  f.responses.smore_list_linkedin_connections = () => ({ connections: [sender] })
+  const now = Date.now
+  Date.now = () => now() + 131000
+  try {
+    assert.equal((await f.turn("ollie_check_draft", receipt)).ok, false)
+    assert.deepEqual(f.sent("smore_get_draft"), [])
+    assert.equal(f.sent(tool).length, 1)
+  } finally { Date.now = now }
+}))
+
 test("a replaced sender between review and confirmation stops the reply before any write", () => windowTest(async f => {
   f.route(false)
   await f.press("tab", "Inbox")
@@ -854,6 +906,264 @@ test("another client’s uncertain send holds the composer until refresh; recove
   assert.equal(f.sent("smore_get_linkedin_reply").length, 3)
   assert.equal(f.sent("smore_submit_linkedin_message").length, 1)
 }))
+
+type Desktop = ReturnType<typeof desktop>
+
+async function reviewSam(f: Desktop) {
+  await f.press("tab", "Inbox")
+  await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+  f.control("reply:input").editor!.SetText("Monday works.")
+  await f.press("reply")
+}
+
+async function stageSam(f: Desktop) {
+  const { signal_type, observed_at } = (await f.turn("smore_lookup_linkedin_post_comments")).value
+  const lead = { ...f.lead, signal_type, observed_at }
+  return f.turn("ollie_stage_leads", { connection_id: f.sender.connection_id, leads: [lead] })
+}
+
+test("a disconnected Camp peer cannot reopen an uncertain reply in writable foreground storage", () => windowTest(async f => {
+  const local = new Map<string, string>()
+  Object.assign(f.ctx.GetService("Workspace"), {
+    StatAsync: async (path: string) => ({ exists: local.has(path) }),
+    ReadFileAsync: async (path: string) => ({ text: local.get(path) }),
+    WriteFileAsync: async (path: string, value: string) => { local.set(path, value); return { ok: true } },
+  })
+  const tool = "smore_submit_linkedin_message"
+  f.route(false)
+  await reviewSam(f)
+  await f.press("confirm")
+  const saved = f.queue().replies[0]
+  assert.equal(saved.receipt.state, "checking")
+  f.peer().disconnect()
+  await flush()
+  for (const other of [false, true, false]) {
+    f.route(other)
+    await flush()
+    await f.press("tab", "Inbox")
+    await f.press(JSON.stringify([f.sender.member_urn, saved.args.conversation_urn, ""]))
+    const editor = f.tree().find(w => w.key === "reply:input")?.editor
+    if (editor) {
+      editor.SetText(saved.args.body)
+      await f.press("reply")
+      await f.press("confirm")
+    }
+    assert.equal(f.sent(tool).length, 1)
+    assert.equal(editor, undefined)
+    assert.match(f.words(), /Reconnect Ollie|Checking delivery/)
+  }
+  assert.equal(local.size, 0)
+  assert.equal((await f.turn()).ok, true)
+  await f.press("tab", "Inbox")
+  await f.press(JSON.stringify([f.sender.member_urn, saved.args.conversation_urn, ""]))
+  assert.ok(f.words().includes("Checking delivery"))
+  assert.deepEqual(f.queue().replies, [saved])
+  assert.equal(f.sent(tool).length, 1)
+}))
+
+test("disconnect cancels an open approval even if the same Camp session immediately rebinds", () => windowTest(async f => {
+  f.route(false)
+  await reviewSam(f)
+  const old = f.control("confirm")
+  f.peer().disconnect()
+  old.onPress!()
+  assert.equal((await f.turn()).ok, true)
+  old.onPress!()
+  await flush()
+  assert.equal(existsSync(f.path("queue")), false)
+  assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+}))
+
+for (const code of ["revision_conflict", "rate_limited"]) {
+  test(`a definite ${code} permits a fresh sequence review without repeating the apply`, () => windowTest(async f => {
+    const tool = "smore_apply_linkedin_automation"
+    const args = { connection_id: f.sender.connection_id, defaults_revision: f.defaults.revision }
+    const stage = () => f.turn("ollie_stage_sequence", args)
+    assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
+    assert.ok((await stage()).ok)
+    f.refusals.set(tool, code)
+    await f.press("sequence:8")
+    await f.press("confirm")
+    const refused = f.queue().activations[0]
+    assert.equal(refused.state, "blocked")
+    assert.match(refused.detail, code === "revision_conflict" ? /changed/i : /wait/i)
+    f.refusals.delete(tool)
+    await f.press("reload")
+    await f.press("tick")
+    assert.equal(f.sent(tool).length, 1)
+    assert.ok((await stage()).ok)
+    await f.press("sequence:8")
+    await f.press("cancel")
+    assert.equal(f.sent(tool).length, 1)
+    await f.press("sequence:8")
+    await f.press("confirm")
+    assert.equal(f.sent(tool).length, 2)
+    assert.equal(f.queue().activations[0].state, "applied")
+    assert.notEqual(f.queue().activations[0].key, refused.key)
+    assert.equal((await stage()).ok, false)
+  }))
+}
+
+for (const code of ["daily_limit", "outside_window", "ended_approval"]) {
+  test(`leads refused for ${code} can be staged again after a fresh People check and need new approval`, () => windowTest(async f => {
+    const tool = "smore_append_linkedin_campaign"
+    assert.equal((await stageSam(f)).value.staged, 1)
+    f.refusals.set(tool, code)
+    await f.press("batch")
+    await f.press("confirm")
+    const refused = f.queue().cards[0]
+    assert.equal(refused.state, "blocked")
+    assert.match(refused.detail, code === "daily_limit" ? /allowance/ : code === "ended_approval" ? /ended/ : /working hours/)
+    f.refusals.delete(tool)
+    await f.press("reload")
+    await f.press("tick")
+    const people = f.responses.smore_list_linkedin_people
+    f.responses.smore_list_linkedin_people = () => ({ items: [{ linkedin_url: f.lead.profile_url, state: "invite_queued" }] })
+    assert.equal((await stageSam(f)).value.staged, 0)
+    f.responses.smore_list_linkedin_people = people
+    assert.equal((await stageSam(f)).value.staged, 1)
+    assert.equal((await stageSam(f)).value.staged, 0)
+    await f.press("batch")
+    await f.press("cancel")
+    assert.equal(f.sent(tool).length, 1)
+    await f.press("batch")
+    await f.press("confirm")
+    const [first, second] = f.sent(tool)
+    assert.equal(first.idempotency_key, refused.key)
+    assert.notEqual(second.idempotency_key, first.idempotency_key)
+    assert.equal(second.rows.length, 1)
+    assert.equal(second.rows[0].profile_url, f.lead.profile_url)
+    assert.equal((await stageSam(f)).value.staged, 0)
+    assert.equal(f.sent(tool).length, 2)
+  }))
+}
+
+test("uncertain sequence responses and row-level blocks cannot be staged over", () => windowTest(async f => {
+  const tool = "smore_apply_linkedin_automation"
+  const stage = () => f.turn("ollie_stage_sequence", { connection_id: f.sender.connection_id, defaults_revision: 8 })
+  await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })
+  assert.ok((await stage()).ok)
+  f.responses[tool] = () => { throw new Error("Offline") }
+  await f.press("sequence:8")
+  await f.press("confirm")
+  assert.equal(f.queue().activations[0].state, "checking")
+  assert.equal((await stage()).ok, false)
+  assert.equal((await stageSam(f)).value.staged, 1)
+  const row = f.queue().cards[0]
+  f.responses.smore_append_linkedin_campaign = () => ({ campaign_id: "campaign", revision: 5, added_row_ids: [],
+    already_present_row_ids: [], conflicting_row_ids: [], blocked_row_ids: [row.row_id] })
+  await f.press("batch")
+  await f.press("confirm")
+  await f.press("tick")
+  assert.equal(f.queue().cards[0].state, "blocked")
+  assert.equal((await stageSam(f)).value.staged, 0)
+  assert.equal(f.sent(tool).length, 1)
+  assert.equal(f.sent("smore_append_linkedin_campaign").length, 1)
+}))
+
+for (const when of ["after the last tick", "while confirming"]) {
+  for (const action of ["reply", "enrollment"]) {
+    test(`a missing count ${when} excludes learning from the ${action} and the saved request`, () => windowTest(async f => {
+      await f.press("tab", "Settings")
+      await f.press("learning")
+      const { confirmed_linkedin_sends_count: _, ...sender } = f.sender
+      const removeCount = () => { f.responses.smore_list_linkedin_connections = () => ({ connections: [sender] }) }
+      if (when === "after the last tick") removeCount()
+      if (action === "reply") await reviewSam(f)
+      else {
+        await f.press("tab", "Outreach")
+        assert.equal((await stageSam(f)).value.staged, 1)
+        await f.press("batch")
+      }
+      if (when === "while confirming") {
+        assert.match(f.words(), /only after confirmed delivery/)
+        removeCount()
+      } else assert.match(f.words(), /Learning is off/)
+      await f.press("confirm")
+      const tool = action === "reply" ? "smore_submit_linkedin_message" : "smore_append_linkedin_campaign"
+      const sent = f.sent(tool)
+      assert.equal(sent.length, 1)
+      for (const value of [sent, f.dispatched, f.queue()]) assert.doesNotMatch(JSON.stringify(value), /voice_confirmation|signal_context/)
+      assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].learningEnabled, true)
+    }))
+  }
+}
+
+test("one unavailable receipt leaves its lock intact while later conversations settle independently", () => windowTest(async f => {
+  const tool = "smore_get_linkedin_reply"
+  const replies = ["first", "second"].map(key => ({
+    key, args: { connection_id: f.sender.connection_id, conversation_urn: `conversation:${key}`, expected_inbound_urn: key, body: "Monday works." },
+    receipt: { state: "queued" as const, receiptId: key, runId: `run:${key}` },
+  }))
+  writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: { ...blank(), replies } } }))
+  let unavailable = true
+  f.responses[tool] = ({ reply_id }) => {
+    if (reply_id === "first" && unavailable) throw new Error("Offline")
+    return { reply_id, run_id: `run:${reply_id}`, conversation_urn: `conversation:${reply_id}`, expected_inbound_urn: reply_id, delivery: "sent" }
+  }
+  f.peer().disconnect()
+  await flush()
+  assert.equal((await f.turn()).ok, true)
+  assert.deepEqual(f.sent(tool).map(r => r.reply_id), ["first", "second"])
+  assert.deepEqual(f.queue().replies[0], replies[0])
+  assert.equal(f.queue().replies[1].receipt.state, "sent")
+  unavailable = false
+  await f.press("tick")
+  assert.deepEqual(f.sent(tool).map(r => r.reply_id), ["first", "second", "first"])
+  assert.ok(f.queue().replies.every(r => r.receipt.state === "sent"))
+  assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+}))
+
+test("a conversation_changed refusal allows a new review after rebind and refresh", () => windowTest(async f => {
+  const tool = "smore_submit_linkedin_message"
+  f.route(false)
+  f.refusals.set(tool, "conversation_changed")
+  await reviewSam(f)
+  await f.press("confirm")
+  assert.equal(f.queue().replies[0].receipt.state, "blocked")
+  assert.match(f.words(), /conversation changed/)
+  f.refusals.delete(tool)
+  f.peer().disconnect()
+  await flush()
+  assert.equal((await f.turn()).ok, true)
+  await f.press("tab", "Inbox")
+  await f.press("refresh")
+  await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+  assert.equal(f.control("reply:input").editor!.Text(), "")
+  f.control("reply:input").editor!.SetText("Monday still works.")
+  await f.press("reply")
+  assert.equal(f.sent(tool).length, 1)
+  await f.press("confirm")
+  assert.equal(f.sent(tool).length, 2)
+  assert.notEqual(f.sent(tool)[0].idempotency_key, f.sent(tool)[1].idempotency_key)
+  assert.deepEqual(f.queue().replies.map(r => r.receipt.state), ["checking", "blocked"])
+}))
+
+for (const readTool of ["smore_get_linkedin_activity_policy", "smore_list_linkedin_conversations"]) {
+  test(`a failed ${readTool} keeps the last acknowledged targeting and sender`, () => windowTest(async f => {
+    const tool = "ollie_save_icp"
+    const first = { connection_id: f.sender.connection_id, icp: "Designers", signals: ["hiring"], sequence_preferences: "Short" }
+    const other = { ...f.sender, connection_id: "another", member_urn: "urn:li:fsd_profile:another" }
+    f.responses.smore_list_linkedin_connections = () => ({ connections: [f.sender, other] })
+    f.responses.smore_get_linkedin_activity_policy = ({ connection_id }) => ({ ...f.policy, connection_id,
+      sender_urn: connection_id === other.connection_id ? other.member_urn : f.sender.member_urn })
+    f.responses.smore_list_linkedin_conversations = () => ({ items: [] })
+    assert.ok((await f.turn(tool, first)).value.saved)
+    const next = { ...first, connection_id: other.connection_id, icp: "Engineers" }
+    const target = read(f.path("icp")), settings = read(f.path("settings"))
+    f.refusals.set(readTool, "rate_limited")
+    assert.equal((await f.turn(tool, next)).ok, false)
+    assert.equal(read(f.path("icp")), target)
+    assert.equal(read(f.path("settings")), settings)
+    await f.press("tab", "Settings")
+    assert.ok(f.words().includes(f.sender.member_urn))
+    f.refusals.delete(readTool)
+    assert.deepEqual(await f.turn(tool, next), { ok: true, value: { saved: true } })
+    assert.deepEqual(JSON.parse(read(f.path("icp"))).sessions[f.session], next)
+    assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].channel.sender, other.connection_id)
+    assert.ok(f.words().includes(other.member_urn))
+  }))
+}
 
 test("the installer can be repeated and removes only its own LinkedIn link", () => {
   const home = mkdtempSync(join(tmpdir(), "smore-install-"))
