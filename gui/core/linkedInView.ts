@@ -263,6 +263,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
     const frozen = !mode || !state.sender?.can_send || !state.tools.has("smore_submit_linkedin_message")
     const text = state.reply.Text()
     return card("compose", [
+      state.blocked && state.blocked !== state.message ? notice(state.blocked) : null,
       field("reply", mode === "follow-up" ? "Follow-up" : "Reply", 1000, "Write or dictate a message…", frozen),
       !mode ? note("Refresh to check for a message you can answer.") : null,
       row(button("dictate", recording ? "Stop dictation" : "Dictate", {

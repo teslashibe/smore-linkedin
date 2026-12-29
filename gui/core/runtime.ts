@@ -1,6 +1,6 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
-import type { Blueprint, Contract as API, Teammate } from "./types"
+import type { BeforeSend, Blueprint, Contract as API, Teammate } from "./types"
 import { Grant, loopback, origin, type CampAccount } from "./grant"
 import { Transport } from "./transport"
 import { Contract, Refusal } from "./contract"
@@ -11,13 +11,13 @@ import { Voice } from "./voice"
 import { Settings, allowed } from "./settings"
 import { Tokens, tokens } from "./tokens"
 import { Relay, type Target } from "./chat"
-import { blank, pendingReply, QueueStore, text, validFile, type Files, type ICP } from "./queue"
+import { blank, blockedReply, pendingReply, QueueStore, text, validFile, type Files, type ICP } from "./queue"
 import { Approvals } from "./review"
 import { LinkedInView } from "./linkedInView"
 import type { Action, Filter, Panel, SenderChoice, Tab } from "./panel"
 import { citedSignal, rank, validateLead, type Policy } from "../adapter"
-import { classifyRefusal, conversationKey, inboxCounts, listConversations, markConversation, readThread, refreshInbox,
-  replyMode, type Conversation, type InboxFilter } from "../inbox"
+import { classifyRefusal, conversationKey, conversationName, inboxCounts, listConversations, markConversation, readThread,
+  refreshInbox, replyMode, sameMessage, type Conversation, type InboxFilter, type Message } from "../inbox"
 
 interface Team {
   register(teammate: Teammate): string
@@ -83,6 +83,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   let connect = ""
   let version = 0
   let inboxVersion = 0
+  let replyAnchor: { name: string; message?: Message } | undefined
   let requested = 0
   let observed = 0
   let unavailable = 0
@@ -100,6 +101,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     state.cards = rank(queue.value.cards.filter(row => row.connection_id === id))
     state.activations = queue.value.activations.filter(a => a.sender === id)
     state.pending = id && state.thread ? pendingReply(queue.value, id, state.thread.conversation_urn) : undefined
+    state.blocked = id && state.thread && !state.pending ?
+      blockedReply(queue.value, id, state.thread.conversation_urn, state.thread.newest_urn) : undefined
     state.badge = ready() ? state.cards.filter(c => c.state === "new").length + inboxCounts(state.conversations)["Waiting on you"] : 0
     refresh()
   }
@@ -117,6 +120,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     voice.cancel()
   }
   function clearSelection() {
+    replyAnchor = undefined
     state.thread = undefined
     state.selected = undefined
     state.editing = undefined
@@ -147,10 +151,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   function watch(client: API): API {
     return {
       tools: client.tools,
-      async call<T>(name: string, input: Record<string, unknown>, key?: string) {
-        if (name !== "smore_list_linkedin_connections") return client.call<T>(name, input, key)
+      async call<T>(name: string, input: Record<string, unknown>, key?: string, beforeSend?: BeforeSend) {
+        if (name !== "smore_list_linkedin_connections") return client.call<T>(name, input, key, beforeSend)
         const order = ++requested
-        const value = await client.call<T>(name, input, key)
+        const value = await client.call<T>(name, input, key, beforeSend)
         if (!ready() || order < observed) return value
         observed = order
         connections.clear()
@@ -284,12 +288,12 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   async function refreshSender(before = inboxVersion) {
     const sender = state.sender
     if (!sender) return
-    const results = await Promise.allSettled([policy(), inbox(before)])
-    for (const result of results) if (result.status === "rejected") problem(result.reason)
-    if (ready() && sender === state.sender && queue.available) {
+    if (ready() && queue.available) {
       void approvals.checkReplies(sender.connection_id).catch(problem)
       void approvals.check(sender.connection_id).catch(problem)
     }
+    const results = await Promise.allSettled([policy(), inbox(before)])
+    for (const result of results) if (result.status === "rejected") problem(result.reason)
   }
   async function synchronize() {
     const previous = state.sender
@@ -349,6 +353,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     clearSelection()
     state.selected = row
     state.thread = thread
+    replyAnchor = { name: conversationName(row), message: thread.messages.at(-1) }
   }
   async function perform(action: Action, id?: string) {
     if (action === "reload") return reload()
@@ -445,6 +450,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
     if (action === "refresh" && state.sender) {
       inboxVersion++
+      state.thread = undefined
       const result = await refreshInbox(api, state.sender)
       inboxVersion++
       state.conversations = result.conversations
@@ -452,8 +458,15 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       const selected = state.selected
       if (selected) {
         const next = state.conversations.find(c => conversationKey(c) === conversationKey(selected) && c.recipient_urn === selected.recipient_urn)
-        if (next) { state.thread = await readThread(api, next); state.selected = next }
-        else clearSelection()
+        if (!next) return clearSelection()
+        const thread = await readThread(api, next)
+        const anchor = thread.messages.at(-1)
+        const name = conversationName(next)
+        if (name !== replyAnchor?.name || !sameMessage(anchor, replyAnchor.message) ||
+            thread.newest_urn !== anchor?.urn || !sameMessage(anchor, next.last_message)) state.reply.SetText("")
+        replyAnchor = { name, message: anchor }
+        state.thread = thread
+        state.selected = next
       }
       return
     }

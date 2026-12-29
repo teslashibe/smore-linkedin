@@ -1,4 +1,4 @@
-import type { Blueprint, Contract as API, Failure, Tool } from "./types"
+import type { BeforeSend, Blueprint, Contract as API, Failure, Tool } from "./types"
 import type { Transport } from "./transport"
 
 const words: Record<Failure, string> = {
@@ -14,6 +14,7 @@ const words: Record<Failure, string> = {
   duplicate_reply: "This reply was already submitted. Refresh the conversation to check its status.",
   additional_message_unanswered: "A follow-up is still unanswered. Wait for the person to reply before sending another.",
   conversation_changed: "The conversation changed. Refresh it and review the latest message before replying.",
+  approval_changed: "Couldn’t confirm the current learning settings. Check Settings and review again.",
   outside_window: "It’s outside this sender’s working hours. Check the next sending window in Settings.",
   weekly_invitation_limit: "This sender has reached the weekly invitation limit. Check when it resets in S’more.",
   monthly_invitation_limit: "This sender has reached the monthly invitation limit. Check next month’s sending schedule.",
@@ -72,6 +73,7 @@ function named(value: unknown): Failure | undefined {
   if (value === -32601) return "missing_scope"
   if (typeof value !== "string") return
   const code = value.trim().toLowerCase()
+  if (code === "approval_changed") return
   if (Object.hasOwn(words, code)) return code as Failure
   if (Object.hasOwn(aliases, code)) return aliases[code]
 }
@@ -196,7 +198,7 @@ export function Contract(blueprint: Blueprint, transport: ReturnType<typeof Tran
     return list
   }
 
-  async function call<T>(name: string, args: Record<string, unknown>, key?: string): Promise<T> {
+  async function call<T>(name: string, args: Record<string, unknown>, key?: string, beforeSend?: BeforeSend): Promise<T> {
     const start = session()
     const input = snapshot(args)
     const tool = (await tools()).find(item => item.name === name)
@@ -206,7 +208,7 @@ export function Contract(blueprint: Blueprint, transport: ReturnType<typeof Tran
       throw new Refusal("invalid_response")
     }
     try {
-      const result = await transport.rpc("tools/call", { name, arguments: input }, key)
+      const result = await transport.rpc("tools/call", { name, arguments: input }, key, beforeSend)
       if (start !== session()) throw new Refusal("signed_out")
       return unpack(result) as T
     } catch (error) {

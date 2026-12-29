@@ -2,7 +2,7 @@ import { chatTools, Evidence } from "./evidence"
 import { Refusal } from "./contract"
 import { record, steps, text, validICP, type ICP, type Input, type QueueStore } from "./queue"
 import { citedSignal, dedupe, profile, reviewSequence, type Lead, type Sender, type Sequence, type Step } from "../adapter"
-import type { Contract, Settings, Writing } from "./types"
+import type { BeforeSend, Contract, Settings, Writing } from "./types"
 
 interface Call {
   directory: string
@@ -83,12 +83,13 @@ async function suggestion(api: Contract, local: Target, pending: PendingDraft, u
       if (pending.reading) throw new Refusal("activity_conflict")
       pending.reading = true
       try {
-        if (pending.threshold !== undefined) {
+        const check = async () => {
           await local.refreshCount()
           await local.verifyLearning()
           verifyDraft(local, pending)
         }
-        writing = await api.call<Writing>("smore_get_draft", { draft_id: id })
+        writing = await api.call<Writing>("smore_get_draft", { draft_id: id }, undefined,
+          pending.threshold === undefined ? undefined : check)
         if (pending.threshold !== undefined) await local.verifyLearning()
       }
       finally { pending.reading = false }
@@ -136,7 +137,7 @@ async function draft(api: Contract, args: Input, local: Target, resume: boolean)
   const drafts = local.drafts
   const threshold = local.settings.learningThreshold
   const eligibility = local.eligibility()
-  if (local.settings.learningEnabled && sender && (sender.confirmed_linkedin_sends_count ?? 0) >= threshold) {
+  if (local.settings.learningEnabled && sender) {
     const count = await local.refreshCount()
     await local.verifyLearning()
     if (drafts !== local.drafts || !local.settings.learningEnabled || threshold !== local.settings.learningThreshold) {
@@ -147,7 +148,14 @@ async function draft(api: Contract, args: Input, local: Target, resume: boolean)
       input.learning_threshold = threshold
     }
   }
-  const initial = await api.call<Writing>("smore_draft_linkedin_message", input, input.idempotency_key)
+  const check = async (retry: boolean) => {
+    if (retry) await local.refreshCount()
+    await local.verifyLearning()
+    if (drafts !== local.drafts || eligibility !== local.eligibility() || threshold !== local.settings.learningThreshold ||
+        input.sender_urn !== local.sender()?.member_urn) throw new Refusal("account_forbidden")
+  }
+  const initial = await api.call<Writing>("smore_draft_linkedin_message", input, input.idempotency_key,
+    input.learning_threshold === undefined ? undefined : check)
   if (input.learning_threshold !== undefined) {
     await local.verifyLearning()
     if (eligibility !== local.eligibility()) throw new Refusal("account_forbidden")
@@ -209,9 +217,13 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
     }
     const checked: Contract = {
       async tools() { check(); const value = await client.tools(); check(); return value },
-      async call<T>(tool: string, data: Input, stable?: string) {
+      async call<T>(tool: string, data: Input, stable?: string, beforeSend?: BeforeSend) {
         check()
-        const value = await client.call<T>(tool, data, stable)
+        const value = await client.call<T>(tool, data, stable, async retry => {
+          check()
+          if (beforeSend) await beforeSend(retry)
+          check()
+        })
         check()
         return value
       },

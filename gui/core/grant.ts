@@ -1,4 +1,4 @@
-import type { Blueprint, Phase, Result, RpcRequest } from "./types"
+import type { BeforeSend, Blueprint, Phase, Result, RpcRequest } from "./types"
 
 const production = "https://app.makesmores.com"
 const random = /^[A-Za-z0-9_-]{43}$/
@@ -386,24 +386,32 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
     }
   }
 
-  async function post(request: RpcRequest, idempotency?: string, active = () => true): Promise<Result> {
-    const current = credential
-    if (!active() || !aligned() || !current?.workspace || (phase !== "ready" && request.method !== "tools/list")) return { status: 401 }
+  async function post(request: RpcRequest, idempotency?: string, active = () => true, beforeSend?: BeforeSend): Promise<Result> {
+    if (!active() || !aligned() || !credential?.workspace || (phase !== "ready" && request.method !== "tools/list")) return { status: 401 }
     const attempt = revision
-    const send = (grant: Credential) => http.FetchAsync({
-      url: resource, method: "POST", timeout: 30, json: request,
-      headers: { Authorization: `Bearer ${grant.access}`, "X-Workspace-ID": grant.workspace,
-        Accept: "application/json, text/event-stream", ...(idempotency ? { "Idempotency-Key": idempotency } : {}) },
-    }).catch(() => ({ status: 0 }))
-    let result = await send(current)
+    let used = credential
+    async function send(retry: boolean): Promise<Result> {
+      if (beforeSend) {
+        try { await beforeSend(retry) }
+        catch (withheld) { return { status: 0, withheld } }
+      }
+      if (!active() || !aligned() || !credential || attempt !== revision) return { status: 401 }
+      used = credential
+      return http.FetchAsync({
+        url: resource, method: "POST", timeout: 30, json: request,
+        headers: { Authorization: `Bearer ${used.access}`, "X-Workspace-ID": used.workspace,
+          Accept: "application/json, text/event-stream", ...(idempotency ? { "Idempotency-Key": idempotency } : {}) },
+      }).catch(() => ({ status: 0 }))
+    }
+    let result = await send(false)
     if (!active() || !aligned() || attempt !== revision) return { status: 401 }
     if (result.status === 401 && phase === "ready") {
-      if (current === credential) {
-        refresh ??= renew(current).finally(() => { if (attempt === revision) refresh = undefined })
+      if (used === credential) {
+        refresh ??= renew(used).finally(() => { if (attempt === revision) refresh = undefined })
         await refresh
       }
       if (!active() || !aligned() || !credential || attempt !== revision) return { status: 401 }
-      result = await send(credential)
+      result = await send(true)
       if (result.status === 401 && active() && attempt === revision) await expire()
     }
     return active() && aligned() && attempt === revision ? result : { status: 401 }

@@ -394,6 +394,7 @@ function refusal(error: unknown): Outcome | undefined {
     case "daily_limit": return restage("This sender has used today’s request allowance.")
     case "credits_exhausted": return restage("Check your workspace’s credit balance.")
     case "sender_paused": return restage("Sending is paused for this LinkedIn sender.")
+    case "paused": return restage("Outreach is paused. Check your workspace’s status in S’more.")
     case "activity_disabled": return { detail: "Check LinkedIn monitoring for this sender in S’more." }
     case "outreach_disabled": return { detail: "LinkedIn outreach is disabled for this workspace." }
     case "outside_window": return restage("This is outside the sender’s working hours.")
@@ -440,7 +441,8 @@ function enrollmentResult(review: EnrollmentReview, rows: EnrollmentRow[], revis
 }
 
 export async function submitEnrollment(api: Contract, review: EnrollmentReview, baseKey: string, persist: Persist,
-    settle: (key: string, results: RowResult[]) => Promise<void>, eligible = () => true): Promise<RowResult[]> {
+    settle: (key: string, results: RowResult[]) => Promise<void>, eligible = () => true,
+    verify?: (key: string, retry: boolean) => Promise<void>): Promise<RowResult[]> {
   const approved = consume(api, review)
   checkKey(baseKey)
   const results: RowResult[] = []
@@ -455,10 +457,11 @@ export async function submitEnrollment(api: Contract, review: EnrollmentReview, 
     let chunk: RowResult[]
     let stop = false
     try {
-      const answer = await api.call<Data>(tool, exactRequest, key)
+      const answer = await api.call<Data>(tool, exactRequest, key, verify && learning ? retry => verify(key, retry) : undefined)
       chunk = enrollmentResult(approved, rows, revision, answer)
       stop = chunk.some(row => row.state === "checking")
     } catch (error) {
+      if (record(error) && error.code === "approval_changed") throw error
       const refused = refusal(error)
       chunk = rows.map<RowResult>(({ row_id }) => refused ? { row_id, state: "blocked", ...refused } : checking(row_id))
       stop = true

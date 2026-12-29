@@ -79,9 +79,11 @@ export interface Tool {
   inputSchema: { type: string; properties?: Record<string, unknown>; required?: string[] }
 }
 
+export type BeforeSend = (retry: boolean) => Promise<void>
+
 export interface Contract {
   tools(): Promise<readonly Tool[]>
-  call<T>(name: string, args: Record<string, unknown>, key?: string): Promise<T>
+  call<T>(name: string, args: Record<string, unknown>, key?: string, beforeSend?: BeforeSend): Promise<T>
 }
 
 export interface Adapter {
@@ -121,6 +123,7 @@ export interface RpcRequest {
 
 export interface Result {
   status: number
+  withheld?: unknown
   json?: unknown
   text?: string
   headers?: Record<string, string>
@@ -130,12 +133,12 @@ export interface Session {
   readonly revision: number
   readonly scopes: readonly string[]
   readonly workspace: string
-  post(request: RpcRequest, key?: string, current?: () => boolean): Promise<Result>
+  post(request: RpcRequest, key?: string, current?: () => boolean, beforeSend?: BeforeSend): Promise<Result>
 }
 
 export type Failure = "missing_scope" | "insufficient_scope" | "account_forbidden" | "credits_exhausted" | "charge_pending" |
   "rate_limited" | "signed_out" | "offline" | "invalid_response" | "duplicate_reply" | "additional_message_unanswered" |
-  "conversation_changed" | "outside_window" | "weekly_invitation_limit" | "monthly_invitation_limit" |
+  "approval_changed" | "conversation_changed" | "outside_window" | "weekly_invitation_limit" | "monthly_invitation_limit" |
   "daily_invitation_number" | "daily_limit" | "ended_approval" | "activity_conflict" | "revision_conflict" |
   "idempotency_conflict" | "recipient_contacted" | "sender_paused" | "paused" | "activity_disabled" |
   "outreach_disabled" | "automation_not_ready" | "send_unknown" | "invalid_request" | "invalid_row" |

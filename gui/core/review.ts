@@ -1,5 +1,5 @@
 import { applySequence, readSender, reconcileEnrollment, reconcileSequence, reviewEnrollment, reviewSequence, submitEnrollment } from "../adapter"
-import { classifyRefusal, conversationName, dispatchReply, listConversations, pollReply, reviewReply } from "../inbox"
+import { classifyRefusal, conversationName, dispatchReply, listConversations, pollReply, reviewReply, sameMessage } from "../inbox"
 import { Refusal } from "./contract"
 import type { Contract, Receipt } from "./types"
 import { lockActivation, lockReply, lockRows, pendingReply, record, settleRows, type Activation, type Card, type QueueStore, type Reply } from "./queue"
@@ -64,11 +64,18 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
         if (personal && !eligible()) throw updated()
         lockRows(q, key, request, review.sender.member_urn)
       })
+      if (!personal) active(id, review.sender.member_urn)
+    }, (key, rows) => store.update(q => settleRows(q, key, rows)), eligible, async (key, retry) => {
       try {
-        if (personal) await verifyLearning()
+        if (retry) {
+          const latest = await readSender(api, id)
+          if (!latest.learningAvailable || latest.sender.member_urn !== review.sender.member_urn ||
+              latest.sender.display_name !== review.sender.display_name) throw updated()
+        }
+        await verifyLearning()
         active(id, review.sender.member_urn)
-        if (personal && !eligible()) throw updated()
-      } catch (error) {
+        if (!eligible()) throw updated()
+      } catch {
         await store.update(q => {
           for (const card of q.cards) if (card.key === key) {
             if (card.state !== "checking") throw updated()
@@ -77,9 +84,9 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
           }
           q.enrollments = q.enrollments.filter(e => e.key !== key)
         })
-        throw error
+        throw new Refusal("approval_changed")
       }
-    }, (key, rows) => store.update(q => settleRows(q, key, rows)), eligible)
+    })
     if (review.skipped.length) {
       const skip = new Set(review.skipped.map(c => c.row_id))
       await store.update(q => {
@@ -170,10 +177,8 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       panel.thread = { ...thread, deliveryUncertain: true }
       throw new Refusal("send_unknown")
     }
-    if (!last || !anchor || conversationName(latest) !== conversationName(selected) || last.urn !== anchor.urn ||
-        last.conversation_urn !== args.conversation_urn || last.recipient_urn !== selected.recipient_urn ||
-        last.direction !== anchor.direction || last.sender_urn !== anchor.sender_urn || last.kind !== anchor.kind ||
-        last.provenance === "invitation" || last.body !== anchor.body) {
+    if (!last || conversationName(latest) !== conversationName(selected) || !sameMessage(last, anchor) ||
+        last.conversation_urn !== args.conversation_urn || last.recipient_urn !== selected.recipient_urn) {
       panel.thread = undefined
       throw new Refusal("conversation_changed")
     }
@@ -184,23 +189,27 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       if (args.voice_confirmation && !eligible()) throw updated()
       lockReply(q, key, args)
     })
-    try {
-      if (args.voice_confirmation) await verifyLearning()
-      active(sender.connection_id, sender.member_urn)
-      if (args.voice_confirmation && !eligible()) throw updated()
-    } catch (error) {
-      await store.update(q => {
-        const reply = q.replies.find(r => r.key === key)
-        if (reply?.receipt.state !== "checking" || reply.receipt.receiptId) throw updated()
-        q.replies = q.replies.filter(r => r !== reply)
-      })
-      throw error
+    if (!args.voice_confirmation) active(sender.connection_id, sender.member_urn)
+    const beforeSend = async (retry: boolean) => {
+      try {
+        if (retry && !await verify()) throw updated()
+        await verifyLearning()
+        active(sender.connection_id, sender.member_urn)
+        if (!eligible()) throw updated()
+      } catch {
+        await store.update(q => {
+          const reply = q.replies.find(r => r.key === key)
+          if (reply?.receipt.state !== "checking" || reply.receipt.receiptId) throw updated()
+          q.replies = q.replies.filter(r => r !== reply)
+        })
+        throw new Refusal("approval_changed")
+      }
     }
     let result: Receipt
     try {
-      result = await dispatchReply(api, args, key)
+      result = await dispatchReply(api, args, key, args.voice_confirmation ? beforeSend : undefined)
     } catch (e) {
-      if (e instanceof Refusal && e.code === "conversation_changed") {
+      if (e instanceof Refusal && (e.code === "conversation_changed" || e.code === "activity_conflict")) {
         panel.thread = undefined
         panel.reply.SetText("")
       }

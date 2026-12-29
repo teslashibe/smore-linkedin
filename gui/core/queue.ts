@@ -145,6 +145,12 @@ export function pendingReply(q: Queue, id: string, conversation: string) {
     !["sent", "blocked"].includes(r.receipt.state))
 }
 
+export function blockedReply(q: Queue, id: string, conversation: string, anchor: string) {
+  const latest = q.replies.find(r => r.args.connection_id === id && r.args.conversation_urn === conversation &&
+    (r.args.anchor_message_urn ?? r.args.expected_inbound_urn) === anchor)
+  if (latest?.receipt.state === "blocked" && text(latest.receipt.detail)) return latest.receipt.detail
+}
+
 export function lockReply(q: Queue, key: string, args: ReplyArgs) {
   if (pendingReply(q, args.connection_id, args.conversation_urn) ||
       q.replies.some(r => r.receipt.state === "sent" && r.args.connection_id === args.connection_id &&

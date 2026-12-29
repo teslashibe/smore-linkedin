@@ -1,4 +1,4 @@
-import type { Contract, Receipt } from "./core/types"
+import type { BeforeSend, Contract, Receipt } from "./core/types"
 
 export const inboxFilters = ["Waiting on you", "All", "Done"] as const
 export type InboxFilter = typeof inboxFilters[number]
@@ -72,6 +72,12 @@ export function conversationKey(row: Conversation) {
 
 export function conversationName(row: Conversation) {
   return row.person?.name?.trim() || row.person?.first_name?.trim() || row.recipient_urn || "LinkedIn member"
+}
+
+export function sameMessage(a?: Message, b?: Message) {
+  return !!a && !!b && a.urn === b.urn && a.conversation_urn === b.conversation_urn &&
+    a.recipient_urn === b.recipient_urn && a.sender_urn === b.sender_urn && a.direction === b.direction &&
+    a.kind === b.kind && a.provenance !== "invitation" && b.provenance !== "invitation" && a.body === b.body
 }
 
 export function messageLabel(message: Message) {
@@ -226,7 +232,7 @@ function validAnchor(inbound: unknown, additional: unknown, anchor: unknown) {
   return additional === undefined && anchor === undefined && nonblank(inbound)
 }
 
-export async function dispatchReply(api: Contract, args: ReplyArgs, key: string): Promise<Receipt> {
+export async function dispatchReply(api: Contract, args: ReplyArgs, key: string, beforeSend?: BeforeSend): Promise<Receipt> {
   if (!nonblank(key) || !/^[A-Za-z0-9._:-]{1,128}$/.test(key)) throw new Error("Save the approval before sending.")
   checkBody(args.body)
   if (Object.keys(args).some(field => !replyFields.has(field)) || !nonblank(args.connection_id) || !nonblank(args.conversation_urn) ||
@@ -235,7 +241,7 @@ export async function dispatchReply(api: Contract, args: ReplyArgs, key: string)
     throw new Error("Review the message and its conversation again.")
   }
   const result = await api.call<{ reply_id: string; run_id: string }>("smore_submit_linkedin_message",
-    { ...args, idempotency_key: key }, key)
+    { ...args, idempotency_key: key }, key, beforeSend)
   if (!nonblank(result?.reply_id)) return { state: "checking", detail: uncertain }
   if (!nonblank(result.run_id)) return { state: "checking", receiptId: result.reply_id, detail: uncertain }
   return { state: "queued", receiptId: result.reply_id, runId: result.run_id }
@@ -296,6 +302,7 @@ const refusals: Record<string, string> = {
   admin_required: "Ask a workspace owner or admin to manage this LinkedIn account.",
   connection_required: selectSender,
   sender_paused: "Sending is paused. Review the blocked batch in S’more.",
+  paused: "Outreach is paused. Check your workspace’s status in S’more.",
   invalid_request: "S’more couldn’t accept these details. Refresh and review them again.",
   not_found: "S’more couldn’t find this item. Check the workspace and refresh.",
   rate_limited: "S’more is limiting requests. Wait before checking again.",

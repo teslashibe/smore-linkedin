@@ -40,6 +40,7 @@ export interface Panel {
   selected?: Conversation
   thread?: Thread
   pending?: Reply
+  blocked?: string
   editing?: Card
   note: Editor
   after: Editor

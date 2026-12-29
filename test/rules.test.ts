@@ -758,6 +758,25 @@ test("a stale confirmed count cannot enable learning or personalize a new sugges
   assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].learningEnabled, false)
 }))
 
+for (const count of [0, 99, 100]) {
+  test(`the first draft after 99 confirmed sends uses the current count of ${count}`, () => windowTest(async f => {
+    const tool = "smore_draft_linkedin_message"
+    const list = "smore_list_linkedin_connections"
+    f.sender.confirmed_linkedin_sends_count = 99
+    await f.press("tab", "Settings")
+    await f.press("learning")
+    assert.match(f.words(), /99 \/ 100 confirmed sends/)
+    const reads = f.sent(list).length
+    f.sender.confirmed_linkedin_sends_count = count
+    const args = { type: "invite", source_text: "Hello Sam", idempotency_key: "draft-current" }
+    f.responses[tool] = () => ({ type: "invite", draft_id: "current", platform: "linkedin", state: "ready", options: [] })
+    assert.ok((await f.turn(tool, args)).ok)
+    assert.deepEqual(f.sent(tool), [count < 100 ? args : { ...args, sender_urn: f.sender.member_urn, learning_threshold: 100 }])
+    assert.equal(f.sent(list).length, reads + 1)
+    assert.ok(f.words().includes(`${count} / 100 confirmed sends`))
+  }))
+}
+
 test("a pending personal suggestion stays private if the confirmed count vanishes before polling", () => windowTest(async f => {
   const tool = "smore_draft_linkedin_message"
   f.sender.confirmed_linkedin_sends_count = 100
@@ -824,6 +843,50 @@ test("a reply confirmation rechecks the recipient, latest message and uncertain 
   await f.press("reply")
   await f.press("confirm")
   assert.equal(f.sent("smore_submit_linkedin_message").length, 1)
+}))
+
+for (const during of ["composition", "confirmation", "thread failure", "list failure"]) for (const edited of [true, false]) {
+  test(`a ${edited ? "changed body" : "new message"} during ${during} opens with an empty composer`, () => windowTest(async f => {
+    const tool = "smore_submit_linkedin_message"
+    const list = "smore_list_linkedin_conversations"
+    const read = "smore_get_linkedin_conversation"
+    const row = (f.responses[list]({}) as { items: { last_message: object }[] }).items[0]
+    await reviewSam(f)
+    const last = { ...row.last_message, urn: edited ? "incoming" : "newer", body: "Only Tuesday is possible." }
+    f.responses[list] = () => ({ items: [{ ...row, last_message: last }] })
+    f.responses[read] = () => ({ items: [last], inbox_complete: true })
+    await f.press(during === "confirmation" ? "confirm" : "cancel")
+    if (during.endsWith("failure")) {
+      const failed = during === "list failure" ? list : read
+      f.refusals.set(failed, "rate_limited")
+      await f.press("refresh")
+      assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+      f.refusals.delete(failed)
+    }
+    await f.press("refresh")
+    assert.match(f.words(), /Only Tuesday is possible/)
+    assert.equal(f.control("reply:input").editor!.Text(), "")
+    assert.equal(f.tree().find(w => w.key === "reply" && w.onPress)?.disabled, true)
+    assert.equal(existsSync(f.path("queue")), false)
+    assert.deepEqual(f.sent(tool), [])
+  }))
+}
+
+test("refresh restores the original draft only for the same recipient name and message", () => windowTest(async f => {
+  const list = "smore_list_linkedin_conversations"
+  const row = (f.responses[list]({}) as { items: object[] }).items[0]
+  await reviewSam(f)
+  await f.press("cancel")
+  f.refusals.set(list, "rate_limited")
+  await f.press("refresh")
+  assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+  f.refusals.delete(list)
+  await f.press("refresh")
+  assert.equal(f.control("reply:input").editor!.Text(), "Monday works.")
+  f.responses[list] = () => ({ items: [{ ...row, person: { name: "Another person" } }] })
+  await f.press("refresh")
+  assert.equal(f.control("reply:input").editor!.Text(), "")
+  assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
 }))
 
 test("refresh never carries an unsent reply over to another recipient", () => windowTest(async f => {
@@ -1125,7 +1188,7 @@ test("a confirmed per-account conflict needs fresh sequence previews and another
   assert.equal(f.queue().activations[0].state, "applied")
 }))
 
-for (const code of ["revision_conflict", "rate_limited", "credits_required", "insufficient_credits"]) {
+for (const code of ["revision_conflict", "rate_limited", "credits_required", "insufficient_credits", "paused"]) {
   test(`a definite ${code} permits a fresh sequence review without repeating the apply`, () => windowTest(async f => {
     const tool = "smore_apply_linkedin_automation"
     const args = { connection_id: f.sender.connection_id, defaults_revision: f.defaults.revision }
@@ -1137,7 +1200,8 @@ for (const code of ["revision_conflict", "rate_limited", "credits_required", "in
     await f.press("confirm")
     const refused = f.queue().activations[0]
     assert.equal(refused.state, "blocked")
-    assert.match(refused.detail, code.includes("credits") ? /credit/ : code === "revision_conflict" ? /changed/i : /wait/i)
+    assert.match(refused.detail, code.includes("credits") ? /credit/ : code === "revision_conflict" ? /changed/i :
+      code === "paused" ? /paused/ : /wait/i)
     f.refusals.delete(tool)
     await f.press("reload")
     await f.press("tick")
@@ -1155,7 +1219,7 @@ for (const code of ["revision_conflict", "rate_limited", "credits_required", "in
   }))
 }
 
-for (const code of ["daily_limit", "outside_window", "ended_approval", "credits_required", "insufficient_credits"]) {
+for (const code of ["daily_limit", "outside_window", "ended_approval", "credits_required", "insufficient_credits", "paused"]) {
   test(`leads refused for ${code} can be staged again after a fresh People check and need new approval`, () => windowTest(async f => {
     const tool = "smore_append_linkedin_campaign"
     assert.equal((await stageSam(f)).value.staged, 1)
@@ -1164,7 +1228,7 @@ for (const code of ["daily_limit", "outside_window", "ended_approval", "credits_
     await f.press("confirm")
     const refused = f.queue().cards[0]
     assert.equal(refused.state, "blocked")
-    assert.match(refused.detail, code.includes("credits") ? /credit/ :
+    assert.match(refused.detail, code.includes("credits") ? /credit/ : code === "paused" ? /paused/ :
       code === "daily_limit" ? /allowance/ : code === "ended_approval" ? /ended/ : /working hours/)
     f.refusals.delete(tool)
     await f.press("reload")
@@ -1357,7 +1421,130 @@ for (const action of ["reply", "enrollment"]) for (const timing of ["before conf
   }))
 }
 
+function renewOn(f: Desktop, tool: string, during: () => Promise<void>) {
+  const http = f.ctx.GetService("Http")
+  const fetch = http.FetchAsync
+  const attempts: HttpRequest[] = []
+  let renewals = 0
+  let renewal: Promise<void> | undefined
+  Object.assign(f.ctx.GetService("Secrets"), { SetAsync: async () => true })
+  Object.assign(http, { async FetchAsync(req: HttpRequest) {
+    if (req.url.endsWith("/oauth/token")) {
+      renewals++
+      renewal = during()
+      await renewal
+      return { status: 200, ok: true, json: { resource: f.resource, token_type: "Bearer",
+        scope: blueprint.scopes.join(" "), access_token: f.access, refresh_token: f.refresh } }
+    }
+    if (req.json?.params.name === tool) {
+      attempts.push(req)
+      if (attempts.length === 1) return { status: 401 }
+    }
+    return fetch(req)
+  } })
+  return { attempts, renewals: () => renewals, renewed: () => renewal }
+}
+
+for (const action of ["reply", "enrollment"]) for (const change of ["opt-out", "missing count", "restored count", "unchanged consent"]) {
+  test(`${action} renewal rechecks learning after ${change}`, () => windowTest(async f => {
+    const tool = action === "reply" ? "smore_submit_linkedin_message" : "smore_append_linkedin_campaign"
+    await f.press("tab", "Settings")
+    await f.press("learning")
+    if (action === "reply") await reviewSam(f)
+    else {
+      await f.press("tab", "Outreach")
+      assert.equal((await stageSam(f)).value.staged, 1)
+      await f.press("batch")
+    }
+    assert.match(f.words(), /only after confirmed delivery/)
+    const { attempts, renewals, renewed } = renewOn(f, tool, async () => {
+      if (change === "opt-out") await optOutElsewhere(f)
+      if (change.endsWith("count")) {
+        const { confirmed_linkedin_sends_count: _, ...sender } = f.sender
+        f.responses.smore_list_linkedin_connections = () => ({ connections: [sender] })
+        if (change === "restored count") {
+          assert.ok((await f.turn("smore_list_linkedin_connections")).ok)
+          f.responses.smore_list_linkedin_connections = () => ({ connections: [f.sender] })
+          assert.ok((await f.turn("smore_list_linkedin_connections")).ok)
+        }
+      }
+    })
+    await f.press("confirm")
+    await renewed()
+    await flush()
+    assert.equal(renewals(), 1)
+    assert.match(JSON.stringify(attempts[0].json), /voice_confirmation/)
+    const key = attempts[0].json.params.arguments.idempotency_key
+    assert.equal(attempts[0].headers?.["Idempotency-Key"], key)
+    if (change === "unchanged consent") {
+      assert.equal(attempts.length, 2)
+      assert.deepEqual(attempts[1].json, attempts[0].json)
+      assert.equal(attempts[1].headers?.["Idempotency-Key"], key)
+      assert.equal(f.sent(tool).length, 1)
+      await f.press("reload")
+      assert.equal(action === "reply" ? f.queue().replies[0].receipt.state : f.queue().cards[0].state, "checking")
+      assert.equal(attempts.length, 2)
+      return
+    }
+    assert.equal(attempts.length, 1)
+    assert.deepEqual(f.sent(tool), [])
+    assert.match(f.words(), /learning settings/)
+    assert.doesNotMatch(JSON.stringify(f.queue()), /voice_confirmation|signal_context|checking/)
+    assert.deepEqual(f.sent("smore_get_linkedin_reply"), [])
+    await f.press("reload")
+    if (action === "reply") await reviewSam(f)
+    else await f.press("batch")
+    if (change === "restored count") assert.match(f.words(), /only after confirmed delivery/)
+    else assert.match(f.words(), /Learning is off/)
+    assert.equal(attempts.length, 1)
+    await f.press("confirm")
+    assert.equal(f.sent(tool).length, 1)
+    assert.notEqual(f.sent(tool)[0].idempotency_key, key)
+    if (change === "restored count") assert.match(JSON.stringify(f.sent(tool)), /voice_confirmation/)
+    else assert.doesNotMatch(JSON.stringify(f.sent(tool)), /voice_confirmation|signal_context/)
+  }))
+}
+
+for (const action of ["reply", "enrollment"]) {
+  test(`a service error named approval_changed cannot release an uncertain ${action}`, () => windowTest(async f => {
+    const tool = action === "reply" ? "smore_submit_linkedin_message" : "smore_append_linkedin_campaign"
+    await f.press("tab", "Settings")
+    await f.press("learning")
+    if (action === "reply") await reviewSam(f)
+    else {
+      await f.press("tab", "Outreach")
+      assert.equal((await stageSam(f)).value.staged, 1)
+      await f.press("batch")
+    }
+    f.refusals.set(tool, "approval_changed")
+    await f.press("confirm")
+    assert.doesNotMatch(f.words(), /learning settings/)
+    const key = f.sent(tool)[0].idempotency_key
+    await f.press("reload")
+    await f.press("tick")
+    const q = f.queue()
+    assert.equal(action === "reply" ? q.replies[0].key : q.enrollments[0].key, key)
+    assert.equal(action === "reply" ? q.replies[0].receipt.state : q.cards[0].state, "checking")
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
 for (const stage of ["draft", "poll"]) {
+  test(`a personalized ${stage} stops if another window opts out during renewal`, () => windowTest(async f => {
+    f.sender.confirmed_linkedin_sends_count = 100
+    await f.press("tab", "Settings")
+    await f.press("learning")
+    const draft = "smore_draft_linkedin_message"
+    const tool = stage === "draft" ? draft : "smore_get_draft"
+    const { attempts, renewals } = renewOn(f, tool, () => optOutElsewhere(f))
+    const answer = await f.turn(draft, { type: "invite", source_text: "Hello Sam", idempotency_key: "draft-renewal" })
+    assert.equal(renewals(), 1)
+    assert.equal(attempts.length, 1)
+    assert.deepEqual(f.sent(tool), [])
+    assert.equal(answer.ok, false)
+    assert.equal(f.control("learning").checked, false)
+  }))
+
   test(`another window opting out prevents a personalized ${stage}`, () => windowTest(async f => {
     f.sender.confirmed_linkedin_sends_count = 100
     await f.press("tick")
@@ -1381,7 +1568,7 @@ for (const stage of ["draft", "poll"]) {
   }))
 }
 
-for (const code of ["credits_required", "insufficient_credits", "daily_limit", "charge_pending"]) {
+for (const code of ["credits_required", "insufficient_credits", "daily_limit", "paused", "charge_pending"]) {
   test(`reply ${code} preserves the original key and the appropriate delivery state`, () => windowTest(async f => {
     const tool = "smore_submit_linkedin_message"
     f.refusals.set(tool, code)
@@ -1404,11 +1591,57 @@ for (const code of ["credits_required", "insufficient_credits", "daily_limit", "
       return
     }
     if (code.includes("credits")) assert.match(saved.receipt.detail!, /credit/)
+    if (code === "paused") assert.match(saved.receipt.detail!, /paused/)
+    await f.press("tab", "Inbox")
+    await f.press(JSON.stringify([f.sender.member_urn, saved.args.conversation_urn, ""]))
+    assert.ok(f.words().includes(saved.receipt.detail!))
+    assert.equal(f.control("reply:input").editor!.Text(), "")
+    await f.press("refresh")
+    assert.ok(f.words().includes(saved.receipt.detail!))
+    await f.press("back")
     await reviewSam(f)
     assert.equal(f.sent(tool).length, 1)
     await f.press("confirm")
     assert.equal(f.sent(tool).length, 2)
     assert.notEqual(f.sent(tool)[1].idempotency_key, saved.key)
+    assert.equal(f.words().includes(saved.receipt.detail!), false)
+  }))
+}
+
+test("a refused reply explanation belongs only to its original message", () => windowTest(async f => {
+  f.refusals.set("smore_submit_linkedin_message", "credits_required")
+  await reviewSam(f)
+  await f.press("confirm")
+  const row = (f.responses.smore_list_linkedin_conversations({}) as { items: { last_message: object }[] }).items[0]
+  const last = { ...row.last_message, urn: "changed", body: "Only Tuesday is possible." }
+  f.responses.smore_list_linkedin_conversations = () => ({ items: [{ ...row, last_message: last }] })
+  f.responses.smore_get_linkedin_conversation = () => ({ items: [last], inbox_complete: true })
+  await f.press("refresh")
+  assert.doesNotMatch(f.words(), /credit/)
+  assert.match(f.words(), /Only Tuesday/)
+  assert.equal(f.control("reply:input").editor!.Text(), "")
+}))
+
+for (const held of ["smore_get_linkedin_activity_policy", "smore_list_linkedin_conversations"]) {
+  test(`reconnect settles a healthy receipt while ${held} is pending`, () => windowTest(async f => {
+    const read = "smore_get_linkedin_reply"
+    const args = { connection_id: f.sender.connection_id, conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming", body: "Hi" }
+    const reply = { key: "approval", args, receipt: { state: "queued", receiptId: "one", runId: "run" } }
+    writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: { ...blank(), replies: [reply] } } }))
+    const answer = f.responses[held]
+    let release!: () => void
+    f.responses[held] = () => new Promise(resolve => { release = () => resolve(answer({})) })
+    f.responses[read] = () => ({ ...args, reply_id: "one", run_id: "run", delivery: "sent" })
+    f.peer().disconnect()
+    await flush()
+    try {
+      assert.ok((await f.turn()).ok)
+      assert.equal(typeof release, "function")
+      assert.deepEqual(f.sent(read), [{ reply_id: "one" }])
+      assert.equal(f.queue().replies[0].receipt.state, "sent")
+    } finally { release(); await flush() }
+    assert.equal(f.sent(read).length, 1)
+    assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
   }))
 }
 
@@ -1539,9 +1772,15 @@ test("one unavailable receipt leaves its lock intact while later conversations s
   assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
 }))
 
-test("a conversation_changed refusal invalidates the old draft even if the summary has not changed", () => windowTest(async f => {
+async function changedThread(f: Desktop, code: string, followUp = false) {
   const tool = "smore_submit_linkedin_message"
-  f.refusals.set(tool, "conversation_changed")
+  if (followUp) {
+    const row = (f.responses.smore_list_linkedin_conversations({}) as { items: { last_message: object }[] }).items[0]
+    const last = { ...row.last_message, direction: "outbound", sender_urn: f.sender.member_urn, urn: "outgoing" }
+    f.responses.smore_list_linkedin_conversations = () => ({ items: [{ ...row, last_message: last }] })
+    f.responses.smore_get_linkedin_conversation = () => ({ items: [last], inbox_complete: true })
+  }
+  f.refusals.set(tool, code)
   await reviewSam(f)
   const confirm = f.control("confirm")
   await f.press("confirm")
@@ -1553,8 +1792,10 @@ test("a conversation_changed refusal invalidates the old draft even if the summa
     if (f.tree().some(w => w.key === "confirm")) await f.press("confirm")
   }
   assert.equal(f.sent(tool).length, 1)
+  assert.equal(f.sent(tool)[0].expected_inbound_urn, followUp ? "" : "incoming")
+  assert.equal(f.sent(tool)[0].anchor_message_urn, followUp ? "outgoing" : undefined)
   assert.equal(f.queue().replies[0].receipt.state, "blocked")
-  assert.equal(f.tree().find(w => w.key === "reply:input")?.editor?.Text() ?? "", "")
+  assert.ok(!f.tree().some(w => w.key === "reply:input"))
   f.refusals.set("smore_get_linkedin_conversation", "rate_limited")
   await f.press("refresh")
   assert.ok(!f.tree().some(w => w.key === "reply" && !w.disabled))
@@ -1568,6 +1809,22 @@ test("a conversation_changed refusal invalidates the old draft even if the summa
   await f.press("confirm")
   assert.equal(f.sent(tool).length, 2)
   assert.equal(f.sent(tool)[1].body, "I can do Tuesday.")
+}
+
+test("a conversation_changed refusal invalidates the old draft even if the summary has not changed",
+  () => windowTest(f => changedThread(f, "conversation_changed")))
+test("a reply refused with activity_conflict requires a fresh thread and a new draft",
+  () => windowTest(f => changedThread(f, "activity_conflict")))
+test("a follow-up refused with activity_conflict requires a fresh thread and a new draft",
+  () => windowTest(f => changedThread(f, "activity_conflict", true)))
+
+test("a conflict during the inbox read preserves the unsent draft and creates no lock", () => windowTest(async f => {
+  await reviewSam(f)
+  f.refusals.set("smore_list_linkedin_conversations", "activity_conflict")
+  await f.press("confirm")
+  assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+  assert.equal(existsSync(f.path("queue")), false)
+  assert.equal(f.control("reply:input").editor!.Text(), "Monday works.")
 }))
 
 test("a conversation_changed refusal allows a new review after rebind and refresh", () => windowTest(async f => {
