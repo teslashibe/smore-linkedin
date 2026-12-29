@@ -1,7 +1,7 @@
 import { chatTools, Evidence } from "./evidence"
 import { Refusal } from "./contract"
 import { record, sameSender, steps, text, validICP, type ICP, type Input, type QueueStore } from "./queue"
-import { citedSignal, dedupe, profile, reviewSequence, type Lead, type Sender, type Sequence, type Step } from "../adapter"
+import { citedSignal, dedupe, profile, reviewSequence, temporaryEnrollment, type Lead, type Sender, type Sequence, type Step } from "../adapter"
 import type { BeforeSend, Contract, Dispatch, Settings, Writing } from "./types"
 
 interface Call {
@@ -303,7 +303,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       await local.queue.update(q => {
         const sender = selected.member_urn
         const refused = new Set(q.enrollments.filter(e => e.sender_urn === sender && e.request.connection_id === id).map(e => e.key))
-        const known = new Set(q.cards.filter(c => !c.restage || !c.key || !refused.has(c.key)).map(c => profile(c.profile_url)))
+        const known = new Set(q.cards.filter(c => !c.key || !refused.has(c.key) || !temporaryEnrollment(c)).map(c => profile(c.profile_url)))
         for (const row of rows) {
           const key = profile(row.profile_url)
           if (known.has(key)) continue
@@ -319,7 +319,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       const revision = review.defaults_revision
       await local.queue.update(q => {
         if (!sameSender(review.sender, selected)) throw new Refusal("connection_required")
-        if (q.activations.some(a => a.sender === id && a.revision > revision)) throw new Refusal("revision_conflict")
+        if (q.activations.some(a => a.sender === id && (a.revision > revision || a.state === "checking"))) throw new Refusal("revision_conflict")
         const prior = q.activations.find(a => a.sender === id && a.revision === revision)
         if (prior) {
           const replaced = prior.state === "new" && !sameSender(prior.review.sender, review.sender)

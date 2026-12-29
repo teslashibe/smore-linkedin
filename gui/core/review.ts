@@ -147,7 +147,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       "S’more schedules the approved steps, keeps account exceptions and stops on reply.")) return
     active()
     const key = keys()
-    await submission(active, async (lock, save, dispatch) => {
+    const outcome = await submission(active, async (lock, save, dispatch) => {
       const result = await applySequence(api, review, key, (id, request) => lock(id, q => {
         active()
         lockActivation(q, card, id, request)
@@ -157,8 +157,16 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
         if (!entry || entry.state !== "checking") throw updated()
         Object.assign(entry, result)
       })
-      panel.message = result.detail
+      return result
     })
+    panel.message = outcome.detail
+    if (outcome.conflictRevision !== undefined) {
+      const saved = store.value.activations.find(a => a.key === key)
+      if (saved) {
+        await checkActivation(saved)
+        panel.message = store.value.activations.find(a => a.key === key)?.detail ?? outcome.detail
+      }
+    }
   }
 
   async function settle(save: Settle, key: string, receipt: Receipt) {
@@ -260,6 +268,16 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     try { await reconcile(id) }
     finally { checking.delete(id) }
   }
+  async function checkActivation(a: Activation) {
+    if (a.state !== "checking" || !a.request) return
+    const result = await reconcileSequence(api, a.request, a.review.sender, a.conflictRevision)
+    await store.settle(q => {
+      const entry = q.activations.find(row => row.key === a.key && row.state === "checking")
+      if (!entry || entry.conflictRevision !== a.conflictRevision) return
+      delete entry.conflictRevision
+      Object.assign(entry, result)
+    })
+  }
   async function reconcile(id: string) {
     const { enrollments, cards, activations } = store.value
     const pending = new Set(cards.filter(c => c.state === "checking").map(c => c.key))
@@ -268,14 +286,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       const rows = await reconcileEnrollment(api, entry.request, entry.sender_urn)
       await store.settle(q => settleRows(q, entry.key, rows))
     }
-    for (const a of activations) {
-      if (a.sender !== id || a.state !== "checking" || !a.request) continue
-      const result = await reconcileSequence(api, a.request, a.review.sender)
-      await store.settle(q => {
-        const entry = q.activations.find(row => row.key === a.key && row.state === "checking")
-        if (entry) Object.assign(entry, result)
-      })
-    }
+    for (const a of activations) if (a.sender === id) await checkActivation(a)
   }
   return { enroll, activate, send, check, checkReplies }
 }

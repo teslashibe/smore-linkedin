@@ -381,26 +381,37 @@ async function recheckEnrollment(api: Contract, review: EnrollmentReview, revisi
   return learningAvailable
 }
 
+const temporaryRefusals = new Map([
+  ["weekly_invitation_limit", "This sender has reached the weekly invitation limit."],
+  ["monthly_invitation_limit", "This sender has reached the monthly invitation limit."],
+  ["daily_invitation_number", "This sender has used today’s invitation allowance."],
+  ["daily_limit", "This sender has used today’s request allowance."],
+  ["credits_exhausted", "Check your workspace’s credit balance."],
+  ["sender_paused", "Sending is paused for this LinkedIn sender."],
+  ["paused", "Outreach is paused. Check your workspace’s status in S’more."],
+  ["outside_window", "This is outside the sender’s working hours."],
+  ["ended_approval", "The LinkedIn approval ended. Renew it in S’more."],
+  ["revision_conflict", "The saved settings changed."],
+  ["rate_limited", "S’more is limiting requests. Please wait."],
+])
+const newReview = (detail: string) => `${detail} Ask Ollie to prepare a new review when ready.`
+const savedRefusals = new Set(["The LinkedIn approval ended. Review it in S’more.",
+  ...[...temporaryRefusals.values()].flatMap(detail => [detail, newReview(detail)])])
+
+export function temporaryEnrollment(row: { state: string; detail: string; restage?: true }) {
+  return row.state === "blocked" && (row.restage === true || savedRefusals.has(row.detail))
+}
+
 function refusal(error: unknown): Outcome | undefined {
   const code = record(error) ? error.code : undefined
-  const restage = (detail: string): Outcome => ({ detail: `${detail} Ask Ollie to prepare a new review when ready.`, restage: true })
+  const detail = typeof code === "string" && temporaryRefusals.get(code)
+  if (detail) return { detail: newReview(detail), restage: true }
   switch (code) {
     case "missing_scope":
     case "insufficient_scope": return { detail: "Sign in again and allow LinkedIn access." }
     case "account_forbidden": return { detail: "Choose a LinkedIn sender you can use." }
-    case "weekly_invitation_limit": return restage("This sender has reached the weekly invitation limit.")
-    case "monthly_invitation_limit": return restage("This sender has reached the monthly invitation limit.")
-    case "daily_invitation_number": return restage("This sender has used today’s invitation allowance.")
-    case "daily_limit": return restage("This sender has used today’s request allowance.")
-    case "credits_exhausted": return restage("Check your workspace’s credit balance.")
-    case "sender_paused": return restage("Sending is paused for this LinkedIn sender.")
-    case "paused": return restage("Outreach is paused. Check your workspace’s status in S’more.")
     case "activity_disabled": return { detail: "Check LinkedIn monitoring for this sender in S’more." }
     case "outreach_disabled": return { detail: "LinkedIn outreach is disabled for this workspace." }
-    case "outside_window": return restage("This is outside the sender’s working hours.")
-    case "ended_approval": return restage("The LinkedIn approval ended. Renew it in S’more.")
-    case "revision_conflict": return restage("The saved settings changed.")
-    case "rate_limited": return restage("S’more is limiting requests. Please wait.")
   }
 }
 
@@ -527,7 +538,7 @@ export type Sequence = {
   templates: Partial<Record<Step, string>>
 }
 export type SequenceReview = Sequence & { sender: Sender; previews: Partial<Record<Step, string>> }
-export type SequenceResult = Outcome & { state: "applied" | "blocked" | "checking" }
+export type SequenceResult = Outcome & { state: "applied" | "blocked" | "checking"; conflictRevision?: number }
 
 function stagedSequence(input: Sequence): Sequence {
   if (!integer(input?.defaults_revision) || !text(input.person_id) ||
@@ -592,25 +603,32 @@ function uncertainSequence(): SequenceResult {
   return { state: "checking", detail: "Activation is uncertain. Check this account’s sequence in S’more." }
 }
 
-async function accountSequence(api: Contract, sender: Sender, revision: number): Promise<SequenceResult> {
+async function accountSequence(api: Contract, sender: Sender, revision: number, conflictRevision?: number): Promise<SequenceResult> {
   const account = await api.call<Data>("smore_get_linkedin_account_automation", { connection_id: sender.connection_id })
   if (account?.account_id !== sender.connection_id || account.sender_urn !== sender.member_urn ||
-      account.defaults_revision !== revision || account.inherits !== true || account.exceptions) return uncertainSequence()
+      account.inherits !== true || account.exceptions !== null) return uncertainSequence()
+  if (conflictRevision === 0 && account.status === "off" && account.revision === 0 &&
+      account.defaults_revision === null && account.defaults_current_revision === revision) {
+    return { state: "blocked", restage: true, detail: "This account has no sequence. Ask Ollie to prepare a new sequence review." }
+  }
+  if (account.defaults_revision !== revision ||
+      (conflictRevision !== undefined && !integer(account.revision, Math.max(1, conflictRevision)))) return uncertainSequence()
   if (account.status === "active") return { state: "applied", detail: "This sequence is active." }
   if (account.status === "paused") return { state: "blocked", detail: "This sequence is saved and paused in S’more." }
   return uncertainSequence()
 }
 
-export async function reconcileSequence(api: Contract, request: Data, reviewed: Sender): Promise<SequenceResult> {
+export async function reconcileSequence(api: Contract, request: Data, reviewed: Sender, conflictRevision?: number): Promise<SequenceResult> {
   if (!integer(request.defaults_revision) || !Array.isArray(request.account_ids) ||
       request.account_ids.length !== 1 || request.account_ids[0] !== reviewed.connection_id) return uncertainSequence()
   try {
     const sender = await senderFor(api, request.account_ids[0])
-    if (sender.member_urn !== reviewed.member_urn) return uncertainSequence()
-    return await accountSequence(api, sender, request.defaults_revision)
-  } catch {
-    return uncertainSequence()
-  }
+    if (sender.member_urn === reviewed.member_urn) {
+      const result = await accountSequence(api, sender, request.defaults_revision, conflictRevision)
+      if (result.state !== "checking") return result
+    }
+  } catch {}
+  return conflictRevision === undefined ? uncertainSequence() : { ...uncertainSequence(), conflictRevision }
 }
 
 export async function applySequence(api: Contract, review: SequenceReview, key: string, persist: Persist,
@@ -635,7 +653,10 @@ export async function applySequence(api: Contract, review: SequenceReview, key: 
       case "activated":
       case "updated": return integer(account.revision) ? { state: "applied", detail: "This sequence is active." } : uncertainSequence()
       case "unchanged": return accountSequence(api, sender, defaults_revision).catch(uncertainSequence)
-      case "conflict": return { state: "blocked", restage: true, detail: "The account changed. Ask Ollie to prepare a new sequence review." }
+      case "conflict": {
+        const revision = account.revision === undefined ? 0 : account.revision
+        return integer(revision, 0) ? { ...uncertainSequence(), conflictRevision: revision } : uncertainSequence()
+      }
       case "paused": return { state: "blocked", detail: "S’more saved the sequence and kept this account paused." }
       case "not_found": return { state: "blocked", detail: "Reconnect this LinkedIn sender in S’more." }
       case "needs_authority": return { state: "blocked", detail: "You need approval access for this sender." }

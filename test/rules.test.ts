@@ -242,6 +242,8 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     smore_lookup_linkedin_post_comments: () => ({ items: [{ url: source_url, author: { url: profile_url }, comment: signal_summary }] }),
     smore_list_linkedin_templates: ({ name, revision }) => ({ items: [{ name, revision, text: templates[name] }] }),
     smore_get_linkedin_automation_defaults: () => defaults,
+    smore_get_linkedin_account_automation: () => ({ account_id: connection_id, sender_urn, status: "off", revision: 0,
+      defaults_revision: null, defaults_current_revision: defaults.revision, inherits: true, exceptions: null }),
     smore_preview_linkedin_template: ({ name, person_id, text }) => ({ name, person_id, text: (text ?? templates[name])
       .replace("{first_name}", "Sam").replace("{company}", "Oak"), over_limit: false, missing: [], revision: text ? 0 : 4 }),
     smore_draft_linkedin_message: () => draft,
@@ -1423,6 +1425,305 @@ for (const action of ["reply", "enrollment"]) {
     await f.press("tick")
     assert.equal(f.sent(tool).length, 1)
     assert.equal(action === "reply" ? f.queue().replies[0].receipt.state : f.queue().cards[0].state, "checking")
+  }))
+}
+
+for (const status of ["active", "paused", "off", "older", "unknown", "exception", "foreign", "timeout", "denied", "changed"]) {
+  test(`matching activation conflict with account evidence: ${status}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "sequence")
+    const lookup = "smore_get_linkedin_account_automation"
+    const { connection_id: account_id, member_urn: sender_urn } = f.sender
+    const requested = { connection_id: account_id, defaults_revision: 8 }
+    const confirmed = { account_id, sender_urn, status: "active", revision: 2, defaults_revision: 8,
+      inherits: true, exceptions: null, defaults_current_revision: 8 }
+    const account = f.responses[lookup]
+    f.responses[tool] = () => {
+      if (status === "changed") f.sender.member_urn = "urn:li:fsd_profile:replacement"
+      return { defaults_revision: 8, results: [{ account_id, sender_urn, result: "conflict", revision: status === "off" ? 0 : 2 }] }
+    }
+    if (status === "denied") f.refusals.set(lookup, "insufficient_scope")
+    f.responses[lookup] = args => {
+      switch (status) {
+        case "paused": return { ...confirmed, status }
+        case "off": return account(args)
+        case "unknown": return { ...confirmed, status: "off", revision: 0, defaults_revision: null }
+        case "older": return { ...confirmed, defaults_revision: 7 }
+        case "foreign": return { ...confirmed, sender_urn: "another" }
+        case "exception": return { ...confirmed, exceptions: { follow_up: 7 } }
+        case "timeout": throw new Error("Offline")
+        default: return confirmed
+      }
+    }
+    await f.press("confirm")
+    const entry = f.queue().activations[0]
+    assert.equal(entry.state, status === "active" ? "applied" : ["paused", "off"].includes(status) ? "blocked" : "checking")
+    assert.equal(entry.restage, status === "off" ? true : undefined)
+    assert.deepEqual(f.sent(lookup), status === "changed" ? [] : [{ connection_id: account_id }])
+    assert.equal(f.sent(tool).length, 1)
+    if (status === "changed") f.sender.member_urn = sender_urn
+    else assert.equal((await f.turn("ollie_stage_sequence", requested)).ok, status === "off")
+    f.refusals.delete(lookup)
+    f.responses[lookup] = () => confirmed
+    await f.press("reload")
+    await f.press("tick")
+    const after = f.queue().activations[0]
+    assert.equal(after.state, status === "paused" ? "blocked" : status === "off" ? "new" : "applied")
+    if (status !== "off") assert.equal(after.key, entry.key)
+    assert.equal(after.restage, undefined)
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
+for (const outcome of ["active", "paused", "unavailable", "off"]) {
+  test(`interrupted conflict check after reconnect: ${outcome}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "sequence")
+    const lookup = "smore_get_linkedin_account_automation"
+    const { connection_id: account_id, member_urn: sender_urn } = f.sender
+    const args = { connection_id: account_id, defaults_revision: 8 }
+    f.responses[tool] = () => ({ defaults_revision: 8, results: [{ account_id, sender_urn, result: "conflict", revision: 0 }] })
+    const initial = f.responses[lookup]
+    f.responses[lookup] = () => { throw new Error("Offline") }
+    await f.press("confirm")
+    const prior = f.queue().activations[0]
+    assert.equal(prior.state, "checking")
+    assert.equal((await f.turn("ollie_stage_sequence", args)).ok, false)
+    if (outcome === "off") f.responses[lookup] = initial
+    else if (outcome !== "unavailable") f.responses[lookup] = () => ({
+      account_id, sender_urn, status: outcome, revision: 1, defaults_revision: 8, inherits: true, exceptions: null })
+    f.peer().disconnect()
+    assert.ok((await f.turn()).ok)
+    await f.press("tick")
+    const recovered = f.queue().activations[0]
+    assert.equal(recovered.key, prior.key)
+    assert.equal(recovered.state, outcome === "active" ? "applied" : outcome === "unavailable" ? "checking" : "blocked")
+    assert.equal(recovered.restage, outcome === "off" ? true : undefined)
+    assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
+    assert.equal((await f.turn("ollie_stage_sequence", args)).ok, outcome === "off")
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
+for (const reason of ["older", "newer", "changed defaults", "unexpected defaults", "unknown revision",
+  "missing exceptions", "another account", "transport", "nonintegral", "invalid revision", "late rejection"]) {
+  test(`account read after conflict preserves the approved revision: ${reason}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "sequence")
+    const lookup = "smore_get_linkedin_account_automation"
+    const { connection_id: account_id, member_urn: sender_urn } = f.sender
+    const active = { account_id, sender_urn, status: "active", revision: 3, defaults_revision: 8,
+      inherits: true, exceptions: null, defaults_current_revision: 8 }
+    const off = f.responses[lookup]
+    f.responses[tool] = () => {
+      if (reason === "transport") throw new Error("Offline")
+      const revision = reason === "nonintegral" ? 0.1 : reason === "invalid revision" ? -1 : reason === "changed defaults" ? 0 : 3
+      return { defaults_revision: 8, results: [{ account_id, sender_urn, result: "conflict", revision }] }
+    }
+    f.responses[lookup] = args => {
+      switch (reason) {
+        case "older": return { ...active, revision: 2 }
+        case "newer": return { ...active, revision: 4 }
+        case "changed defaults": return { ...off(args) as object, defaults_current_revision: 9 }
+        case "unexpected defaults": return { ...active, defaults_revision: 9 }
+        case "unknown revision": return { ...active, revision: undefined }
+        case "missing exceptions": return { ...active, exceptions: undefined }
+        case "another account": return { ...active, account_id: "another" }
+        case "late rejection": throw new Error("Offline")
+        default: return off(args)
+      }
+    }
+    await f.press("confirm")
+    const prior = f.queue().activations[0]
+    assert.equal(prior.state, reason === "newer" ? "applied" : "checking")
+    assert.equal(prior.restage, undefined)
+    if (reason === "late rejection") f.responses[lookup] = off
+    await f.press("reload")
+    await f.press("tick")
+    assert.equal(f.queue().activations[0].state, prior.state)
+    assert.equal(f.queue().activations[0].key, prior.key)
+    assert.equal(f.queue().activations[0].restage, undefined)
+    f.defaults.revision++
+    assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
+    const stage = () => f.turn("ollie_stage_sequence", { connection_id: account_id, defaults_revision: 9 })
+    if (reason !== "newer") {
+      assert.equal((await stage()).ok, false)
+      f.responses[lookup] = () => ({ ...active, defaults_current_revision: 9 })
+      await f.press("tick")
+      assert.equal(f.queue().activations[0].state, "applied")
+      assert.equal(f.queue().activations[0].conflictRevision, undefined)
+    }
+    assert.ok((await stage()).ok)
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
+for (const status of ["active", "paused", "off", "inconclusive", "foreign", "unknown"]) {
+  test(`old sequence refusal is checked against the account: ${status}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "sequence")
+    const lookup = "smore_get_linkedin_account_automation"
+    const { connection_id: account_id, member_urn: sender_urn } = f.sender
+    f.responses[tool] = () => { throw new Error("Offline") }
+    await f.press("confirm")
+    const saved = f.queue()
+    const prior = saved.activations[0]
+    prior.state = "blocked"
+    prior.detail = "The account changed. Ask Ollie to prepare a new sequence review."
+    if (status !== "unknown") prior.restage = true
+    writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: saved } }))
+    const account = f.responses[lookup]
+    f.responses[lookup] = args => {
+      if (status === "inconclusive") throw new Error("Offline")
+      if (status === "off") return account(args)
+      return { account_id, sender_urn: status === "foreign" ? "other" : sender_urn, status, revision: 3,
+        defaults_revision: 8, inherits: true, exceptions: null }
+    }
+    await f.press("reload")
+    await f.press("tick")
+    const recovered = f.queue().activations[0]
+    assert.equal(recovered.key, prior.key)
+    assert.equal(recovered.state, status === "active" ? "applied" : ["paused", "off"].includes(status) ? "blocked" : "checking")
+    assert.equal(recovered.restage, status === "off" ? true : undefined)
+    assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
+    assert.equal((await f.turn("ollie_stage_sequence", { connection_id: account_id, defaults_revision: 8 })).ok, status === "off")
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
+for (const later of ["checking", "applied", "blocked"]) {
+  test(`older saved activation cannot replace a later ${later} decision`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "sequence")
+    f.responses[tool] = () => { throw new Error("Offline") }
+    await f.press("confirm")
+    const saved = f.queue()
+    const prior = saved.activations[0]
+    const newer = JSON.parse(JSON.stringify(prior))
+    newer.state = later
+    newer.key = "later"
+    newer.revision = newer.request.defaults_revision = newer.review.defaults_revision = 9
+    saved.activations.push(newer)
+    prior.state = "blocked"
+    prior.detail = "The account changed. Ask Ollie to prepare a new sequence review."
+    prior.restage = true
+    writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: saved } }))
+    await f.press("reload")
+    await f.press("tick")
+    const args = { connection_id: f.sender.connection_id, defaults_revision: 8 }
+    assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
+    assert.equal((await f.turn("ollie_stage_sequence", args)).ok, false)
+    assert.equal(f.queue().activations[1].state, later)
+    assert.equal(f.queue().activations[1].key, newer.key)
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
+for (const status of ["active", "paused", "off", "offline"]) {
+  test(`older sequence check cannot erase a conflict when disconnected: ${status}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "sequence")
+    const lookup = "smore_get_linkedin_account_automation"
+    const { connection_id: account_id, member_urn: sender_urn } = f.sender
+    const prior = f.responses[lookup]
+    const pause = gate()
+    let held = false
+    f.responses[tool] = () => ({ defaults_revision: 8, results: [{ account_id, sender_urn, result: "conflict", revision: 0 }] })
+    f.responses[lookup] = async args => {
+      held = true
+      await pause.wait
+      return prior(args)
+    }
+    try {
+      await f.press("confirm")
+      assert.ok(held)
+      const saved = f.queue().activations[0]
+      assert.equal(saved.state, "checking")
+      assert.equal(saved.conflictRevision, 0)
+      assert.equal(saved.restage, undefined)
+      f.responses[lookup] = args => {
+        if (status === "offline") throw new Error("Offline")
+        if (status === "off") return prior(args)
+        return { account_id, sender_urn, status, revision: 4, defaults_revision: 8, inherits: true, exceptions: null }
+      }
+      f.peer().disconnect()
+      assert.ok((await f.turn()).ok)
+      await f.press("tick")
+      assert.equal(f.queue().activations[0].state, status === "active" ? "applied" : status === "offline" ? "checking" : "blocked")
+    } finally { pause.release(); await flush() }
+    const recovered = f.queue().activations[0]
+    assert.equal(recovered.state, status === "active" ? "applied" : status === "offline" ? "checking" : "blocked")
+    assert.equal(recovered.restage, status === "off" ? true : undefined)
+    assert.equal(recovered.conflictRevision, status === "offline" ? 0 : undefined)
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
+for (const detail of [
+  "This is outside the sender’s working hours.",
+  "This sender has reached the weekly invitation limit.",
+  "This sender has reached the monthly invitation limit.",
+  "This sender has used today’s invitation allowance.",
+  "This sender has used today’s request allowance.",
+  "Sending is paused for this LinkedIn sender.",
+  "The LinkedIn approval ended. Review it in S’more.",
+  "This is outside the sender’s working hours. Ask Ollie to prepare a new review when ready.",
+]) {
+  test(`saved refusal before restaging support: ${detail}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "enrollment")
+    f.refusals.set(tool, "outside_window")
+    await f.press("confirm")
+    f.refusals.delete(tool)
+    const queue = f.queue()
+    const prior = queue.cards[0]
+    delete prior.restage
+    prior.detail = detail
+    assert.equal(prior.state, "blocked")
+    assert.equal(prior.key, f.sent(tool)[0].idempotency_key)
+    writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: queue } }))
+    await f.press("reload")
+    await f.press("tick")
+    const people = "smore_list_linkedin_people"
+    f.responses[people] = args => args.cursor ? { items: [{ linkedin_url: prior.profile_url, state: "invite_sent" }] } :
+      { items: [], next_cursor: "another" }
+    assert.equal((await stageSam(f)).value.staged, 0)
+    f.responses[people] = () => ({ items: [] })
+    assert.equal((await stageSam(f)).value.staged, 1)
+    assert.equal((await stageSam(f)).value.staged, 0)
+    assert.deepEqual(f.queue().enrollments, queue.enrollments)
+    assert.equal(f.queue().cards[0].key, prior.key)
+    assert.equal(f.queue().cards[0].state, "blocked")
+    assert.notEqual(f.queue().cards[1].row_id, prior.row_id)
+    await f.press("batch")
+    await f.press("cancel")
+    assert.equal(f.sent(tool).length, 1)
+    await f.press("batch")
+    await f.press("confirm")
+    assert.equal(f.sent(tool).length, 2)
+    assert.notEqual(f.sent(tool)[1].idempotency_key, prior.key)
+    assert.equal(f.sent(tool)[1].rows.length, 1)
+    assert.equal(f.sent(tool)[1].rows[0].profile_url, prior.profile_url)
+    assert.equal((await stageSam(f)).value.staged, 0)
+  }))
+}
+
+for (const reason of ["changed sender", "checking", "enrolled", "different approval", "row block", "unknown", "access", "stopped"]) {
+  test(`saved refusal does not replace ${reason}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "enrollment")
+    f.refusals.set(tool, "outside_window")
+    await f.press("confirm")
+    const queue = f.queue()
+    const prior = queue.cards[0]
+    delete prior.restage
+    prior.detail = "This is outside the sender’s working hours."
+    if (reason === "changed sender") queue.enrollments[0].sender_urn = "another"
+    if (reason === "checking" || reason === "enrolled") prior.state = reason
+    if (reason === "different approval") prior.detail = "A different message is already approved for this person."
+    if (reason === "row block") prior.detail = "S’more blocked this enrollment. Check the person in S’more."
+    if (reason === "unknown") prior.detail += " Check the campaign."
+    if (reason === "access") prior.detail = "Choose a LinkedIn sender you can use."
+    if (reason === "stopped") prior.detail = "Outreach stopped for this person. Check the campaign in S’more."
+    writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: queue } }))
+    await f.press("reload")
+    await f.press("tick")
+    assert.equal((await stageSam(f)).value.staged, 0)
+    assert.equal(f.queue().cards.length, 1)
+    assert.equal(f.queue().cards[0].key, prior.key)
+    assert.equal(f.sent(tool).length, 1)
   }))
 }
 

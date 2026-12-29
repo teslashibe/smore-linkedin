@@ -8,7 +8,7 @@ export type Card = EnrollmentRow & { connection_id: string; state: RowResult["st
 type Enrollment = { key: string; sender_urn: string; request: Input; ids: string[] }
 export type Activation = {
   revision: number; sender: string; review: SequenceReview; state: "new" | SequenceResult["state"]
-  detail: string; key?: string; request?: Input; restage?: true
+  detail: string; key?: string; request?: Input; restage?: true; conflictRevision?: number
 }
 export type Reply = { key: string; args: ReplyArgs; receipt: Receipt }
 export type Queue = { cards: Card[]; activations: Activation[]; replies: Reply[]; enrollments: Enrollment[] }
@@ -90,6 +90,7 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
         !a.review.steps.every(s => steps.includes(s) && text(a.review.templates?.[s]) && text(a.review.previews?.[s])) ||
         !["new", "checking", "blocked", "applied"].includes(a.state) ||
         (a.restage !== undefined && (a.restage !== true || a.state !== "blocked")) ||
+        (a.conflictRevision !== undefined && (a.state !== "checking" || !Number.isSafeInteger(a.conflictRevision) || a.conflictRevision < 0)) ||
         (a.state === "new" ? a.key !== undefined || a.request !== undefined :
           !a.key || !unique(a.key) || !record(a.request) || !exactActivation(a, a.request))) return false
     const id = JSON.stringify([a.sender, a.revision])
@@ -128,6 +129,21 @@ export function lockActivation(q: Queue, card: Activation, key: string, request:
   if (!entry || entry.state !== "new" || JSON.stringify(entry) !== JSON.stringify(card) || !exactActivation(entry, request) ||
       q.activations.some(a => a.sender === card.sender && a.state === "checking")) throw locked()
   Object.assign(entry, { key, request, state: "checking" })
+}
+
+function recoverActivations(rows: Activation[]) {
+  const latest = new Map<string, number>()
+  for (const a of rows) {
+    if (a.state === "new") continue
+    latest.set(a.sender, a.state === "checking" ? Infinity : Math.max(a.revision, latest.get(a.sender) ?? 0))
+  }
+  return rows.map((a): Activation => {
+    if (a.state !== "blocked" || a.detail !== "The account changed. Ask Ollie to prepare a new sequence review.") return a
+    const saved = { ...a, detail: "Check this account’s sequence in S’more." }
+    delete saved.restage
+    if (latest.get(a.sender) !== a.revision) return saved
+    return { ...saved, state: "checking", conflictRevision: 0 }
+  })
 }
 
 export function settleRows(q: Queue, key: string, results: RowResult[]) {
@@ -292,5 +308,9 @@ export function QueueStore(write: SaveQueue, current: () => boolean, changed: ()
   }
   function settle(edit: Edit) { return reserve(save => save(edit)) }
   return { get value() { return queue }, get available() { return available }, update, reserve, settle,
-    start(q: Queue) { if (available || !current()) throw locked(); queue = q; available = true } }
+    start(q: Queue) {
+      if (available || !current()) throw locked()
+      queue = { ...q, activations: recoverActivations(q.activations) }
+      available = true
+    } }
 }
