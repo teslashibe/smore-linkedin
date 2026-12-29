@@ -86,6 +86,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   let replyAnchor: { name: string; message?: Message } | undefined
   let requested = 0
   let observed = 0
+  let senderRevision = 0
   let unavailable = 0
   let belowThreshold = 0
   const connections = new Map<string, SenderChoice | undefined>()
@@ -93,8 +94,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   let disposed = false
   const queue = QueueStore(async q => {
     if (!disk) throw new Refusal("connection_required")
-    await disk.write("queue", q)
-  }, ready, redraw)
+    return disk.write("queue", q)
+  }, ready, redraw, member?.finishSettlement)
   function redraw() {
     if (!current() || disposed) return
     const id = state.sender?.connection_id
@@ -146,6 +147,17 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const row = connections.get(sender.connection_id)
     if (row?.member_urn === sender.member_urn && row.status === "connected") return row
   }
+  function selectedSender() {
+    const sender = state.sender
+    if (sender ? !connected(sender) : settings.channel.sender) throw new Refusal("connection_required")
+    return sender
+  }
+  function approvalRevision() {
+    const sender = state.sender
+    const row = sender && connected(sender)
+    if (ready() && sender?.can_send && row?.can_send === true &&
+        sender.display_name === (text(row.display_name) ? row.display_name : row.member_urn)) return senderRevision
+  }
   function countFor(sender: SenderChoice) {
     const count = connected(sender)?.confirmed_linkedin_sends_count
     if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) return count
@@ -166,6 +178,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
         }
         const sender = state.sender
         if (sender) {
+          if (approvalRevision() === undefined) senderRevision++
+          if (!connected(sender)) target.drafts = new Map()
           const count = countFor(sender)
           if (count === undefined) unavailable++
           if (count === undefined || count < settings.learningThreshold) {
@@ -190,7 +204,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       throw new Refusal("account_forbidden")
     }
   }
-  const approvals = Approvals(api, state, queue, () => system.RandomId(), ready, review, () => unavailable, verifyLearning)
+  const approvals = Approvals(api, state, queue, () => system.RandomId(), approvalRevision, review, () => unavailable, verifyLearning)
   const base = origin(blueprint.developmentOrigin)
   async function readAccounts(preferred = settings.channel.sender, client = api) {
     const tools = new Set((await client.tools()).map(t => t.name))
@@ -256,9 +270,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const latest = await readPolicy(sender)
     if (state.sender === sender) state.policy = latest
   }
-  async function persistSettings(next = settings) {
+  async function persistSettings(next = settings, optOut = false) {
     if (!ready() || !disk || !queue.available) throw new Refusal("signed_out")
-    await disk.write("settings", next)
+    if (member && optOut) await member.optOut(next)
+    else await disk.write("settings", next)
     if (!ready()) return
     Object.assign(settings, next)
     tick.schedule()
@@ -295,7 +310,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   }
   async function refreshSender(before = inboxVersion) {
     const sender = state.sender
-    if (!sender) return
+    if (!sender || !connected(sender)) return
     if (ready() && queue.available) {
       void approvals.checkReplies(sender.connection_id).catch(problem)
       void approvals.check(sender.connection_id).catch(problem)
@@ -521,7 +536,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       next.learningThreshold = Number(result)
       if (next.learningThreshold !== settings.learningThreshold) target.drafts = new Map()
     } else return
-    try { await persistSettings(next) } catch {
+    try { await persistSettings(next, action === "learning" && !next.learningEnabled) } catch {
       throw new Error("Couldn’t save preferences. Reload and check your settings before continuing.")
     }
   }
@@ -541,7 +556,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   })
   for (const editor of [state.note, state.after, state.reply]) editor.Changed.Connect(() => { if (!disposed && current()) refresh() })
   const target: Target = { queue, saveICP, watch, refreshCount, verifyLearning, eligibility: () => belowThreshold,
-    sender: () => state.sender, drafts: new Map(), settings, current: ready }
+    sender: selectedSender, drafts: new Map(), settings, current: ready }
   return {
     load, state, current, editable, close, target, location,
     dictate: () => act("dictate"),

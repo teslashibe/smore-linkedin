@@ -159,31 +159,63 @@ export function lockReply(q: Queue, key: string, args: ReplyArgs) {
   q.replies.unshift({ key, args, receipt: { state: "checking" } })
 }
 
-export function QueueStore(write: (q: Queue) => Promise<void>, current: () => boolean, changed: () => void) {
+export function releaseUnsent(q: Queue, key: string) {
+  const reply = q.replies.find(r => r.key === key)
+  if (reply) {
+    if (reply.receipt.state !== "checking" || reply.receipt.receiptId) throw locked()
+    q.replies = q.replies.filter(r => r !== reply)
+    return
+  }
+  const activation = q.activations.find(a => a.key === key)
+  if (activation) {
+    if (activation.state !== "checking") throw locked()
+    activation.state = "new"
+    delete activation.key
+    delete activation.request
+    return
+  }
+  if (!q.enrollments.some(e => e.key === key)) throw locked()
+  for (const card of q.cards) if (card.key === key) {
+    if (card.state !== "checking") throw locked()
+    card.state = "new"
+    delete card.key
+  }
+  q.enrollments = q.enrollments.filter(e => e.key !== key)
+}
+
+export type SaveQueue = (q: Queue) => Promise<void | "cancelled">
+type Edit = (q: Queue) => void
+
+export function QueueStore(write: SaveQueue, current: () => boolean, changed: () => void,
+    finish?: (schedule: (save: SaveQueue) => Promise<void>) => Promise<void>) {
   let queue = blank()
   let writing = Promise.resolve()
   let available = false
-  function ready() {
-    if (!available || !current()) throw new Error("Reload this workspace to check saved approvals.")
+  function ready(reserved = false) {
+    if (!available || (!reserved && !current())) throw new Error("Reload this workspace to check saved approvals.")
   }
-  function update(edit: (draft: Queue) => void) {
+  function schedule(edit: Edit, reserved?: SaveQueue) {
     const result = writing.then(async () => {
-      ready()
+      ready(!!reserved)
       const copy: Queue = JSON.parse(JSON.stringify(queue))
       edit(copy)
+      let outcome
       try {
-        await write(copy)
-        ready()
-        queue = copy
-        changed()
+        outcome = await (reserved ?? write)(copy)
       } catch (e) {
         available = false
         throw e
       }
+      if (outcome === "cancelled") throw locked()
+      queue = copy
+      ready()
+      changed()
     })
     writing = result.catch(() => {})
     return result
   }
-  return { get value() { return queue }, get available() { return available }, update,
+  function update(edit: Edit) { return schedule(edit) }
+  function settle(edit: Edit) { return finish ? finish(save => schedule(edit, save)) : update(edit) }
+  return { get value() { return queue }, get available() { return available }, update, settle,
     start(q: Queue) { if (available || !current()) throw locked(); queue = q; available = true } }
 }

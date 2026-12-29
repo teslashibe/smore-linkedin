@@ -89,7 +89,7 @@ async function suggestion(api: Contract, local: Target, pending: PendingDraft, u
           verifyDraft(local, pending)
         }
         writing = await api.call<Writing>("smore_get_draft", { draft_id: id }, undefined,
-          pending.threshold === undefined ? undefined : check)
+          pending.threshold === undefined ? async () => verifyDraft(local, pending) : check)
         if (pending.threshold !== undefined) await local.verifyLearning()
       }
       finally { pending.reading = false }
@@ -149,13 +149,14 @@ async function draft(api: Contract, args: Input, local: Target, resume: boolean)
     }
   }
   const check = async (retry: boolean) => {
+    if (drafts !== local.drafts) throw new Refusal("connection_required")
+    if (input.learning_threshold === undefined) return
     if (retry) await local.refreshCount()
     await local.verifyLearning()
     if (drafts !== local.drafts || eligibility !== local.eligibility() || threshold !== local.settings.learningThreshold ||
         input.sender_urn !== local.sender()?.member_urn) throw new Refusal("account_forbidden")
   }
-  const initial = await api.call<Writing>("smore_draft_linkedin_message", input, input.idempotency_key,
-    input.learning_threshold === undefined ? undefined : check)
+  const initial = await api.call<Writing>("smore_draft_linkedin_message", input, input.idempotency_key, check)
   if (input.learning_threshold !== undefined) {
     await local.verifyLearning()
     if (eligibility !== local.eligibility()) throw new Refusal("account_forbidden")

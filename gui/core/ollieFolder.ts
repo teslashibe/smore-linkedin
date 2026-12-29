@@ -1,4 +1,4 @@
-import type { Files } from "./queue"
+import type { Files, SaveQueue } from "./queue"
 
 const script = String.raw`
 import fcntl, hashlib, json, os, secrets, stat, sys, time
@@ -184,15 +184,19 @@ export function OllieFolder(process: ProcessService, directory: string, session:
   function check() {
     if (!current()) throw new Error("Session changed")
   }
-  async function access(request: object) {
-    check()
+  async function run(request: object) {
     const result = await process.RunAsync({
       program: "openwork-python", args: ["-I", "-S", "-B", "-c", script], timeout: 30,
       stdin: JSON.stringify({ directory, identity, ...request }),
     })
-    check()
     if (!result.ok) throw new Error("Couldn’t verify Ollie’s folder. Reload before continuing.")
     return JSON.parse(result.stdout)
+  }
+  async function access(request: object) {
+    check()
+    const data = await run(request)
+    check()
+    return data
   }
   async function read<K extends keyof Files>(name: K, fallback: Files[K], remember = true): Promise<Files[K]> {
     if (remember) await writing
@@ -230,9 +234,20 @@ export function OllieFolder(process: ProcessService, directory: string, session:
     if (remember) saved.set(name, { version, sessions: data.sessions })
     return value
   }
-  function commit(entries: [keyof Files, Files[keyof Files]][], deadline?: number) {
+  function track(name: keyof Files, work: Promise<void>) {
+    const active = writes[name]
+    const pending = Promise.all([active.get(directory), work.catch(() => {})]).then(() => {
+      if (active.get(directory) === pending) active.delete(directory)
+    })
+    active.set(directory, pending)
+  }
+  function commit(entries: [keyof Files, Files[keyof Files]][], deadline?: number, reserved = false) {
     const copies: typeof entries = JSON.parse(JSON.stringify(entries))
     const result = writing.then(async () => {
+      if (!reserved && !current()) {
+        if (copies.length === 1 && copies[0][0] === "queue") return "cancelled" as const
+        throw new Error("Session changed")
+      }
       const next = new Map<keyof Files, Record<string, unknown>>()
       const updates = copies.map(([name, copy]) => {
         const before = saved.get(name)
@@ -253,7 +268,7 @@ export function OllieFolder(process: ProcessService, directory: string, session:
       if (deadline !== undefined && Date.now() >= deadline) throw new Error("Targeting request expired")
       let result
       try {
-        result = await access({ updates, session, deadline })
+        result = await run({ updates, session, deadline })
       } catch (error) {
         if (deadline === undefined || !current()) throw error
       }
@@ -263,16 +278,22 @@ export function OllieFolder(process: ProcessService, directory: string, session:
         if (typeof versions?.[name] !== "string" || !/^[0-9a-f]{64}$/.test(versions[name])) throw new Error("Invalid saved data")
       }
       for (const [name, sessions] of next) saved.set(name, { version: versions[name], sessions })
+      if (!next.has("queue")) check()
     })
-    writing = result.catch(() => {})
-    for (const [name] of copies) {
-      const active = writes[name]
-      const pending = Promise.all([active.get(directory), writing]).then(() => {
-        if (active.get(directory) === pending) active.delete(directory)
-      })
-      active.set(directory, pending)
-    }
+    writing = result.then(() => {}, () => {})
+    for (const [name] of copies) track(name, writing)
     return result
+  }
+  function finishSettlement(schedule: (save: SaveQueue) => Promise<void>) {
+    check()
+    const result = schedule(queue => commit([["queue", queue]], undefined, true))
+    track("queue", result)
+    return result
+  }
+  function optOut(settings: Files["settings"]) {
+    check()
+    if (settings.learningEnabled !== false) throw new Error("Invalid saved data")
+    return commit([["settings", settings]], undefined, true)
   }
   function write<K extends keyof Files>(name: K, value: Files[K]) {
     return commit([[name, value]])
@@ -280,5 +301,5 @@ export function OllieFolder(process: ProcessService, directory: string, session:
   function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>, deadline: number) {
     return commit([["settings", settings], ["icp", icp]], deadline - 1000)
   }
-  return { read, write, saveTargeting }
+  return { read, write, saveTargeting, finishSettlement, optOut }
 }

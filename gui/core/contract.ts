@@ -14,7 +14,7 @@ const words: Record<Failure, string> = {
   duplicate_reply: "This reply was already submitted. Refresh the conversation to check its status.",
   additional_message_unanswered: "A follow-up is still unanswered. Wait for the person to reply before sending another.",
   conversation_changed: "The conversation changed. Refresh it and review the latest message before replying.",
-  approval_changed: "Couldn’t confirm the current learning settings. Check Settings and review again.",
+  approval_changed: "Couldn’t confirm the sender or learning settings. Check Settings and review again.",
   outside_window: "It’s outside this sender’s working hours. Check the next sending window in Settings.",
   weekly_invitation_limit: "This sender has reached the weekly invitation limit. Check when it resets in S’more.",
   monthly_invitation_limit: "This sender has reached the monthly invitation limit. Check next month’s sending schedule.",

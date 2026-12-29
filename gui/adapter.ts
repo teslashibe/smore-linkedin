@@ -1,4 +1,4 @@
-import type { Contract, Writing } from "./core/types"
+import type { BeforeSend, Contract, Writing } from "./core/types"
 
 type Data = Record<string, unknown>
 export type Persist = (key: string, exactRequest: Data) => Promise<void>
@@ -442,7 +442,7 @@ function enrollmentResult(review: EnrollmentReview, rows: EnrollmentRow[], revis
 
 export async function submitEnrollment(api: Contract, review: EnrollmentReview, baseKey: string, persist: Persist,
     settle: (key: string, results: RowResult[]) => Promise<void>, eligible = () => true,
-    verify?: (key: string, retry: boolean) => Promise<void>): Promise<RowResult[]> {
+    verify?: (key: string, retry: boolean, learning: boolean) => Promise<void>): Promise<RowResult[]> {
   const approved = consume(api, review)
   checkKey(baseKey)
   const results: RowResult[] = []
@@ -457,7 +457,7 @@ export async function submitEnrollment(api: Contract, review: EnrollmentReview, 
     let chunk: RowResult[]
     let stop = false
     try {
-      const answer = await api.call<Data>(tool, exactRequest, key, verify && learning ? retry => verify(key, retry) : undefined)
+      const answer = await api.call<Data>(tool, exactRequest, key, verify ? retry => verify(key, retry, learning) : undefined)
       chunk = enrollmentResult(approved, rows, revision, answer)
       stop = chunk.some(row => row.state === "checking")
     } catch (error) {
@@ -613,7 +613,8 @@ export async function reconcileSequence(api: Contract, request: Data, reviewed: 
   }
 }
 
-export async function applySequence(api: Contract, review: SequenceReview, key: string, persist: Persist): Promise<SequenceResult> {
+export async function applySequence(api: Contract, review: SequenceReview, key: string, persist: Persist,
+    verify?: BeforeSend): Promise<SequenceResult> {
   const expected = reviews.get(review)?.bindings
   const approved = consume(api, review)
   checkKey(key)
@@ -625,7 +626,7 @@ export async function applySequence(api: Contract, review: SequenceReview, key: 
   const exactRequest = freeze({ defaults_revision, account_ids: [sender.connection_id] })
   await persist(key, exactRequest)
   try {
-    const answer = await api.call<Data>("smore_apply_linkedin_automation", exactRequest)
+    const answer = await api.call<Data>("smore_apply_linkedin_automation", exactRequest, undefined, verify)
     const results = records(answer.results)
     const account = results[0]
     if (answer.defaults_revision !== defaults_revision || results.length !== 1 || account.account_id !== sender.connection_id ||
@@ -643,6 +644,7 @@ export async function applySequence(api: Contract, review: SequenceReview, key: 
       default: return uncertainSequence()
     }
   } catch (error) {
+    if (record(error) && error.code === "approval_changed") throw error
     const refused = refusal(error)
     return refused ? { state: "blocked", ...refused } : uncertainSequence()
   }

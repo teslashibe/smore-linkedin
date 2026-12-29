@@ -1,35 +1,61 @@
-import { applySequence, readSender, reconcileEnrollment, reconcileSequence, reviewEnrollment, reviewSequence, submitEnrollment } from "../adapter"
+import { applySequence, readSender, reconcileEnrollment, reconcileSequence, reviewEnrollment, reviewSequence, submitEnrollment, type Sender } from "../adapter"
 import { classifyRefusal, conversationName, dispatchReply, listConversations, pollReply, reviewReply, sameMessage } from "../inbox"
 import { Refusal } from "./contract"
 import type { Contract, Receipt } from "./types"
-import { lockActivation, lockReply, lockRows, pendingReply, record, settleRows, type Activation, type Card, type QueueStore, type Reply } from "./queue"
+import { lockActivation, lockReply, lockRows, pendingReply, record, releaseUnsent, settleRows, type Activation, type Card, type QueueStore, type Reply } from "./queue"
 import { noPersonalMessage, policySummary, sequenceSummary, type Panel } from "./panel"
 
 export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof QueueStore>, random: () => string,
-    current: () => boolean, decide: (title: string, exact: string, accept: string, notice: string) => Promise<boolean>,
+    revision: () => number | undefined, decide: (title: string, exact: string, accept: string, notice: string) => Promise<boolean>,
     availability: () => number, verifyLearning: () => Promise<void>) {
   const updated = () => new Error("The sender or approval changed. Review it again.")
-  function learningReview() {
+  function approval(sender: Sender, unchanged = () => true) {
+    const before = revision()
     const version = availability()
     const enabled = panel.settings.learningEnabled && panel.sender?.confirmed_linkedin_sends_count !== undefined
     const eligible = () => enabled && version === availability() && panel.settings.learningEnabled &&
       panel.sender?.confirmed_linkedin_sends_count !== undefined
-    return { enabled, eligible }
-  }
-  const active = (id: string, urn: string) => {
-    if (!current() || !store.available || id !== panel.sender?.connection_id || urn !== panel.sender?.member_urn ||
-        !panel.sender.can_send) throw updated()
+    function active(account = sender) {
+      if (before === undefined || before !== revision() || !store.available || !unchanged() ||
+          account.connection_id !== sender.connection_id || account.member_urn !== sender.member_urn ||
+          account.display_name !== sender.display_name || sender.connection_id !== panel.sender?.connection_id ||
+          sender.member_urn !== panel.sender.member_urn || sender.display_name !== panel.sender.display_name) throw updated()
+    }
+    async function verify() {
+      const latest = await readSender(api, sender.connection_id)
+      active(latest.sender)
+      return latest.learningAvailable
+    }
+    async function beforeSend(key: string, retry: boolean, personal: boolean) {
+      try {
+        active()
+        if (retry) {
+          const available = await verify()
+          if (personal && !available) throw updated()
+        }
+        if (personal) {
+          await verifyLearning()
+          if (!eligible()) throw updated()
+        }
+        active()
+      } catch {
+        await store.settle(q => releaseUnsent(q, key))
+        throw new Refusal("approval_changed")
+      }
+    }
+    active()
+    return { active, verify, beforeSend, enabled, eligible }
   }
   const keys = () => `li:${random()}`
   const consent = (enabled: boolean) => enabled ? "Use the exact text for learning only after confirmed delivery." : "Learning is off."
 
   async function enroll(cards: Card[]) {
     const sender = panel.sender
-    const { enabled, eligible } = learningReview()
     if (!sender || !cards.length || cards.some(c => c.state !== "new" || c.connection_id !== sender.connection_id)) throw updated()
+    const { active, beforeSend, enabled, eligible } = approval(sender)
     const id = sender.connection_id
     const review = await reviewEnrollment(api, id, cards, { learning: enabled })
-    active(id, review.sender.member_urn)
+    active(review.sender)
     if (!review.rows.length) {
       await store.update(q => {
         const skip = new Set(review.skipped.map(r => r.row_id))
@@ -54,39 +80,17 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     ].join("\n\n")
     if (enabled) await verifyLearning()
     if (!await decide("Review & enroll", exact, `Enroll ${review.rows.length}`, consent(review.learning && eligible()))) return
-    active(id, review.sender.member_urn)
+    active()
     if (enabled) await verifyLearning()
     const results = await submitEnrollment(api, review, keys(), async (key, request) => {
       const personal = Array.isArray(request.rows) && request.rows.some(row => record(row) && row.voice_confirmation === true)
       if (personal) await verifyLearning()
       await store.update(q => {
-        active(id, review.sender.member_urn)
+        active()
         if (personal && !eligible()) throw updated()
         lockRows(q, key, request, review.sender.member_urn)
       })
-      if (!personal) active(id, review.sender.member_urn)
-    }, (key, rows) => store.update(q => settleRows(q, key, rows)), eligible, async (key, retry) => {
-      try {
-        if (retry) {
-          const latest = await readSender(api, id)
-          if (!latest.learningAvailable || latest.sender.member_urn !== review.sender.member_urn ||
-              latest.sender.display_name !== review.sender.display_name) throw updated()
-        }
-        await verifyLearning()
-        active(id, review.sender.member_urn)
-        if (!eligible()) throw updated()
-      } catch {
-        await store.update(q => {
-          for (const card of q.cards) if (card.key === key) {
-            if (card.state !== "checking") throw updated()
-            card.state = "new"
-            delete card.key
-          }
-          q.enrollments = q.enrollments.filter(e => e.key !== key)
-        })
-        throw new Refusal("approval_changed")
-      }
-    })
+    }, (key, rows) => store.settle(q => settleRows(q, key, rows)), eligible, beforeSend)
     if (review.skipped.length) {
       const skip = new Set(review.skipped.map(c => c.row_id))
       await store.update(q => {
@@ -102,20 +106,22 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
   }
 
   async function activate(card: Activation) {
-    active(card.sender, card.review.sender.member_urn)
+    const { active, beforeSend } = approval(card.review.sender)
     if (card.state !== "new" || store.value.activations.some(a => a.sender === card.sender && a.state === "checking")) throw updated()
     const review = await reviewSequence(api, card.sender, card.review)
     if (JSON.stringify(review) !== JSON.stringify(card.review)) throw updated()
+    active(review.sender)
     const exact = `From ${review.sender.display_name} · ${review.sender.member_urn}\nRevision ${card.revision}\n\n${sequenceSummary(card)}`
     if (!await decide("Activate this sequence?", exact, "Approve sequence",
       "S’more schedules the approved steps, keeps account exceptions and stops on reply.")) return
-    active(card.sender, review.sender.member_urn)
-    const result = await applySequence(api, review, keys(), (key, request) => store.update(q => {
-      active(card.sender, review.sender.member_urn)
-      lockActivation(q, card, key, request)
-    }))
-    await store.update(q => {
-      const entry = q.activations.find(a => a.sender === card.sender && a.revision === card.revision)
+    active()
+    const key = keys()
+    const result = await applySequence(api, review, key, (id, request) => store.update(q => {
+      active()
+      lockActivation(q, card, id, request)
+    }), retry => beforeSend(key, retry, false))
+    await store.settle(q => {
+      const entry = q.activations.find(a => a.key === key)
       if (!entry || entry.state !== "checking") throw updated()
       Object.assign(entry, result)
     })
@@ -123,7 +129,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
   }
 
   async function settle(key: string, receipt: Receipt) {
-    await store.update(q => {
+    await store.settle(q => {
       const reply = q.replies.find(r => r.key === key)
       if (!reply || ["sent", "blocked"].includes(reply.receipt.state) ||
           (reply.receipt.runId && reply.receipt.runId !== receipt.runId) ||
@@ -146,28 +152,21 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
 
   async function send() {
     const { selected, thread, sender } = panel
-    const { enabled, eligible } = learningReview()
     if (!selected || !thread || !sender || pendingReply(store.value, sender.connection_id, thread.conversation_urn)) throw updated()
     const preview = reviewReply(sender, thread, panel.reply.Text())
-    const verify = async () => {
-      const { sender: confirmed, learningAvailable } = await readSender(api, sender.connection_id)
-      active(sender.connection_id, confirmed.member_urn)
-      if (confirmed.member_urn !== sender.member_urn || confirmed.display_name !== sender.display_name ||
-          thread !== panel.thread || preview.body !== panel.reply.Text() || selected !== panel.selected) throw updated()
-      return learningAvailable
-    }
+    const { active, verify, beforeSend, enabled, eligible } = approval(sender, () =>
+      thread === panel.thread && preview.body === panel.reply.Text() && selected === panel.selected)
     if (enabled) await verifyLearning()
     const optedIn = enabled && await verify() && eligible()
     const exact = `From ${sender.display_name} · ${sender.member_urn}\nTo ${conversationName(selected)} · ${selected.recipient_urn}\n\n${preview.body}`
     if (!await decide(preview.additional_message ? "Send a follow-up?" : "Send this reply?", exact,
       preview.additional_message ? "Send follow-up" : "Send reply", consent(optedIn))) return
-    active(sender.connection_id, sender.member_urn)
+    active()
     if (enabled) await verifyLearning()
     const available = await verify()
     const inbox = await listConversations(api, sender.member_urn)
-    active(sender.connection_id, sender.member_urn)
+    active()
     const args = optedIn && available && eligible() ? reviewReply(sender, thread, preview.body, true) : preview
-    if (thread !== panel.thread || args.body !== panel.reply.Text() || selected !== panel.selected) throw updated()
     const latest = inbox.find(row => row.urn === args.conversation_urn && row.recipient_urn === selected.recipient_urn)
     const anchor = thread.messages.at(-1)
     const last = latest?.last_message
@@ -185,29 +184,13 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     const key = keys()
     if (args.voice_confirmation) await verifyLearning()
     await store.update(q => {
-      active(sender.connection_id, sender.member_urn)
+      active()
       if (args.voice_confirmation && !eligible()) throw updated()
       lockReply(q, key, args)
     })
-    if (!args.voice_confirmation) active(sender.connection_id, sender.member_urn)
-    const beforeSend = async (retry: boolean) => {
-      try {
-        if (retry && !await verify()) throw updated()
-        await verifyLearning()
-        active(sender.connection_id, sender.member_urn)
-        if (!eligible()) throw updated()
-      } catch {
-        await store.update(q => {
-          const reply = q.replies.find(r => r.key === key)
-          if (reply?.receipt.state !== "checking" || reply.receipt.receiptId) throw updated()
-          q.replies = q.replies.filter(r => r !== reply)
-        })
-        throw new Refusal("approval_changed")
-      }
-    }
     let result: Receipt
     try {
-      result = await dispatchReply(api, args, key, args.voice_confirmation ? beforeSend : undefined)
+      result = await dispatchReply(api, args, key, retry => beforeSend(key, retry, !!args.voice_confirmation))
     } catch (e) {
       if (e instanceof Refusal && (e.code === "conversation_changed" || e.code === "activity_conflict")) {
         panel.thread = undefined
@@ -244,12 +227,12 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     for (const entry of enrollments) {
       if (entry.request.connection_id !== id || !pending.has(entry.key)) continue
       const rows = await reconcileEnrollment(api, entry.request, entry.sender_urn)
-      await store.update(q => settleRows(q, entry.key, rows))
+      await store.settle(q => settleRows(q, entry.key, rows))
     }
     for (const a of activations) {
       if (a.sender !== id || a.state !== "checking" || !a.request) continue
       const result = await reconcileSequence(api, a.request, a.review.sender)
-      await store.update(q => {
+      await store.settle(q => {
         const entry = q.activations.find(row => row.key === a.key && row.state === "checking")
         if (entry) Object.assign(entry, result)
       })
