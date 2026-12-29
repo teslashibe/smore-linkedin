@@ -241,18 +241,27 @@ export function OllieFolder(process: ProcessService, directory: string, session:
     })
     active.set(directory, pending)
   }
-  function commit(entries: [keyof Files, Files[keyof Files]][], deadline?: number, reserved = false) {
+  function commit(entries: [keyof Files, Files[keyof Files]][],
+      { deadline, reserved, pause, verify }: { deadline?: number; reserved?: boolean; pause?: boolean; verify?: () => void } = {}) {
     const copies: typeof entries = JSON.parse(JSON.stringify(entries))
     const result = writing.then(async () => {
       if (!reserved && !current()) {
         if (copies.length === 1 && copies[0][0] === "queue") return "cancelled" as const
         throw new Error("Session changed")
       }
+      try { verify?.() } catch (error) {
+        if (copies.length === 1 && copies[0][0] === "queue") return "cancelled" as const
+        throw error
+      }
       const next = new Map<keyof Files, Record<string, unknown>>()
       const updates = copies.map(([name, copy]) => {
         const before = saved.get(name)
         if (!identity || !before || !validate(copy, name)) throw new Error("Invalid saved data")
         const sessions = { ...before.sessions, [session]: copy }
+        if (pause) {
+          const settings = (before.sessions[session] ?? copy) as Files["settings"]
+          sessions[session] = { ...settings, tickCadence: 0 }
+        }
         if (name === "queue" && legacy && Object.hasOwn(before.sessions, legacy)) {
           const prior = before.sessions[legacy] as Files["queue"]
           const queue = copy as Files["queue"]
@@ -270,9 +279,11 @@ export function OllieFolder(process: ProcessService, directory: string, session:
       try {
         result = await run({ updates, session, deadline })
       } catch (error) {
-        if (deadline === undefined || !current()) throw error
+        if (!next.has("settings")) throw error
       }
-      if (deadline !== undefined && (!result || Date.now() >= deadline)) result = await access({ verify: updates })
+      if (next.has("settings") && (!result?.versions || (deadline !== undefined && Date.now() >= deadline))) {
+        result = await run({ verify: updates })
+      }
       const versions = result?.versions
       for (const name of next.keys()) {
         if (typeof versions?.[name] !== "string" || !/^[0-9a-f]{64}$/.test(versions[name])) throw new Error("Invalid saved data")
@@ -286,20 +297,24 @@ export function OllieFolder(process: ProcessService, directory: string, session:
   }
   function finishSettlement(schedule: (save: SaveQueue) => Promise<void>) {
     check()
-    const result = schedule(queue => commit([["queue", queue]], undefined, true))
+    const result = schedule(queue => commit([["queue", queue]], { reserved: true }))
     track("queue", result)
     return result
   }
   function optOut(settings: Files["settings"]) {
     check()
     if (settings.learningEnabled !== false) throw new Error("Invalid saved data")
-    return commit([["settings", settings]], undefined, true)
+    return commit([["settings", settings]], { reserved: true })
   }
-  function write<K extends keyof Files>(name: K, value: Files[K]) {
-    return commit([[name, value]])
+  function pauseTicks(settings: Files["settings"]) {
+    check()
+    return commit([["settings", settings]], { reserved: true, pause: true })
   }
-  function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>, deadline: number) {
-    return commit([["settings", settings], ["icp", icp]], deadline - 1000)
+  function write<K extends keyof Files>(name: K, value: Files[K], verify?: () => void) {
+    return commit([[name, value]], { verify })
   }
-  return { read, write, saveTargeting, finishSettlement, optOut }
+  function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>, deadline: number, verify?: () => void) {
+    return commit([["settings", settings], ["icp", icp]], { deadline: deadline - 1000, verify })
+  }
+  return { read, write, saveTargeting, finishSettlement, optOut, pauseTicks }
 }

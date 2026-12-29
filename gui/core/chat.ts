@@ -1,6 +1,6 @@
 import { chatTools, Evidence } from "./evidence"
 import { Refusal } from "./contract"
-import { record, steps, text, validICP, type ICP, type Input, type QueueStore } from "./queue"
+import { record, sameSender, steps, text, validICP, type ICP, type Input, type QueueStore } from "./queue"
 import { citedSignal, dedupe, profile, reviewSequence, type Lead, type Sender, type Sequence, type Step } from "../adapter"
 import type { BeforeSend, Contract, Settings, Writing } from "./types"
 
@@ -22,7 +22,7 @@ export interface Target {
   refreshCount(): Promise<number | undefined>
   verifyLearning(): Promise<void>
   eligibility(): number
-  sender(): (Sender & { confirmed_linkedin_sends_count?: number }) | undefined
+  sender(): (Sender & { revision: number; confirmed_linkedin_sends_count?: number }) | undefined
   drafts: Map<string, PendingDraft>
   settings: Settings
   current(): boolean
@@ -275,7 +275,13 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       await local.saveICP({ connection_id, icp, signals, sequence_preferences, threshold }, api, deadline)
       return { saved: true }
     }
-    if (local.sender()?.connection_id !== id) throw new Refusal("connection_required")
+    const selected = local.sender()
+    if (selected?.connection_id !== id) throw new Refusal("connection_required")
+    const verify = () => {
+      check()
+      const sender = local.sender()
+      if (sender?.revision !== selected.revision || !sameSender(selected, sender)) throw new Refusal("connection_required")
+    }
     if (name === "ollie_stage_leads") {
       if (!Array.isArray(args.leads) || !args.leads.length) throw new Refusal("invalid_row")
       const leads = args.leads.map((lead: unknown): Lead => {
@@ -290,9 +296,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       const { rows } = await dedupe(api, leads)
       let staged = 0
       await local.queue.update(q => {
-        check()
-        if (local.sender()?.connection_id !== id) throw new Refusal("connection_required")
-        const sender = local.sender()?.member_urn
+        const sender = selected.member_urn
         const refused = new Set(q.enrollments.filter(e => e.sender_urn === sender && e.request.connection_id === id).map(e => e.key))
         const known = new Set(q.cards.filter(c => !c.restage || !c.key || !refused.has(c.key)).map(c => profile(c.profile_url)))
         for (const row of rows) {
@@ -302,20 +306,23 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
           q.cards.push({ ...row, connection_id: id, row_id: system.RandomId(), state: "new", detail: "" })
           staged++
         }
-      })
+      }, verify)
       return { staged, skipped: leads.length - staged }
     }
     if (name === "ollie_stage_sequence") {
       const review = await sequence(api, id, args.defaults_revision, previewPerson)
       const revision = review.defaults_revision
       await local.queue.update(q => {
-        check()
-        if (local.sender()?.connection_id !== id) throw new Refusal("connection_required")
+        if (!sameSender(review.sender, selected)) throw new Refusal("connection_required")
         const prior = q.activations.find(a => a.sender === id && a.revision === revision)
-        if (prior && (!prior.restage || prior.review.sender.member_urn !== review.sender.member_urn)) throw new Refusal("revision_conflict")
+        if (prior) {
+          const replaced = prior.state === "new" && !sameSender(prior.review.sender, review.sender)
+          const refused = prior.restage && prior.review.sender.member_urn === review.sender.member_urn
+          if (!replaced && !refused) throw new Refusal("revision_conflict")
+        }
         q.activations = q.activations.filter(a => a !== prior && (a.sender !== id || a.state !== "new"))
         q.activations.unshift({ sender: id, revision, review, state: "new", detail: "" })
-      })
+      }, verify)
       return { staged: true, defaults_revision: revision }
     }
     throw new Refusal("missing_scope")

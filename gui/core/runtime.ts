@@ -11,7 +11,7 @@ import { Voice } from "./voice"
 import { Settings, allowed } from "./settings"
 import { Tokens, tokens } from "./tokens"
 import { Relay, type Target } from "./chat"
-import { blank, blockedReply, pendingReply, QueueStore, text, validFile, type Files, type ICP } from "./queue"
+import { blank, blockedReply, pendingReply, QueueStore, sameSender, text, validFile, type Files, type ICP } from "./queue"
 import { Approvals } from "./review"
 import { LinkedInView } from "./linkedInView"
 import type { Action, Filter, Panel, SenderChoice, Tab } from "./panel"
@@ -71,7 +71,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const legacy = auth.camp ? JSON.stringify([...identity, auth.camp.profile]) : undefined
   const validate = (value: Files[keyof Files], kind: keyof Files) => validFile(value, kind, citedSignal)
   const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate, legacy) : undefined
-  const disk = member ?? (auth.camp ? undefined : Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate))
+  const standalone = !member && !auth.camp ? Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate) : undefined
+  const disk = member ?? standalone
   const api = watch(Contract(blueprint, Transport(auth, current)))
   const settings = Settings(blueprint)
   const state: Panel = {
@@ -89,18 +90,20 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   let senderRevision = 0
   let unavailable = 0
   let belowThreshold = 0
-  const connections = new Map<string, SenderChoice | undefined>()
+  type Connection = SenderChoice & { since: number }
+  let connections = new Map<string, Connection | undefined>()
   let writing = false
   let disposed = false
-  const queue = QueueStore(async q => {
+  const queue = QueueStore(async (q, verify) => {
     if (!disk) throw new Refusal("connection_required")
-    return disk.write("queue", q)
+    return disk.write("queue", q, verify)
   }, ready, redraw, member?.finishSettlement)
   function redraw() {
     if (!current() || disposed) return
     const id = state.sender?.connection_id
     state.cards = rank(queue.value.cards.filter(row => row.connection_id === id))
-    state.activations = queue.value.activations.filter(a => a.sender === id)
+    state.activations = queue.value.activations.filter(a => a.sender === id &&
+      (a.state !== "new" || sameSender(a.review.sender, state.sender)))
     state.pending = id && state.thread ? pendingReply(queue.value, id, state.thread.conversation_urn) : undefined
     state.blocked = id && state.thread && !state.pending ?
       blockedReply(queue.value, id, state.thread.conversation_urn, state.thread.newest_urn) : undefined
@@ -150,13 +153,19 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   function selectedSender() {
     const sender = state.sender
     if (sender ? !connected(sender) : settings.channel.sender) throw new Refusal("connection_required")
-    return sender
+    if (sender) return { ...sender, revision: senderRevision }
+  }
+  function guardSender(sender: SenderChoice) {
+    const row = connected(sender)
+    if (!row || !sameSender(sender, row)) throw new Refusal("connection_required")
+    return () => {
+      if (!ready() || connected(sender)?.since !== row.since) throw new Refusal("connection_required")
+    }
   }
   function approvalRevision() {
     const sender = state.sender
     const row = sender && connected(sender)
-    if (ready() && sender?.can_send && row?.can_send === true &&
-        sender.display_name === (text(row.display_name) ? row.display_name : row.member_urn)) return senderRevision
+    if (ready() && sender?.can_send && row?.can_send === true && sameSender(sender, row)) return senderRevision
   }
   function countFor(sender: SenderChoice) {
     const count = connected(sender)?.confirmed_linkedin_sends_count
@@ -167,18 +176,28 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       tools: client.tools,
       async call<T>(name: string, input: Record<string, unknown>, key?: string, beforeSend?: BeforeSend) {
         if (name !== "smore_list_linkedin_connections") return client.call<T>(name, input, key, beforeSend)
-        const order = ++requested
-        const value = await client.call<T>(name, input, key, beforeSend)
+        let order = 0
+        const value = await client.call<T>(name, input, key, async retry => {
+          if (beforeSend) await beforeSend(retry)
+          order = ++requested
+        })
         if (!ready() || order < observed) return value
         observed = order
-        connections.clear()
+        const latest = new Map<string, Connection | undefined>()
         const rows = (value as Accounts)?.connections
         if (Array.isArray(rows)) for (const row of rows) {
-          if (text(row?.connection_id)) connections.set(row.connection_id, connections.has(row.connection_id) ? undefined : row)
+          if (!text(row?.connection_id)) continue
+          const id = row.connection_id
+          const account = { ...row, display_name: text(row.display_name) ? row.display_name : row.member_urn }
+          const prior = connections.get(id)
+          const since = prior && sameSender(account, prior) && prior.status === row.status && prior.can_send === row.can_send ?
+            prior.since : order
+          latest.set(id, latest.has(id) ? undefined : { ...account, since })
         }
         const sender = state.sender
+        if (sender && connections.get(sender.connection_id)?.since !== latest.get(sender.connection_id)?.since) senderRevision++
+        connections = latest
         if (sender) {
-          if (approvalRevision() === undefined) senderRevision++
           if (!connected(sender)) target.drafts = new Map()
           const count = countFor(sender)
           if (count === undefined) unavailable++
@@ -226,11 +245,13 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     return { chosen, url, tools, senders }
   }
   function choose({ chosen, url, tools, senders }: Awaited<ReturnType<typeof readAccounts>>) {
+    if (chosen) guardSender(chosen)
     connect = url
     state.canConnect = !!connect
     state.tools = tools
     state.senders = senders
     if (chosen?.connection_id !== state.sender?.connection_id || chosen?.member_urn !== state.sender?.member_urn) {
+      senderRevision++
       target.drafts = new Map()
       clearSelection()
       state.conversations = []
@@ -241,6 +262,16 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       chosen.confirmed_linkedin_sends_count = countFor(chosen)
       settings.channel.sender = chosen.connection_id
     }
+  }
+  function committedSender(accounts: Awaited<ReturnType<typeof readAccounts>>, verify: () => void) {
+    if (!ready() || !accounts.chosen) throw new Refusal("signed_out")
+    settings.channel.sender = accounts.chosen.connection_id
+    try { verify() } catch {
+      choose({ ...accounts, chosen: undefined, senders: [] })
+      state.message = "The saved sender changed. Reload to check the latest account."
+      throw new Error(state.message)
+    }
+    choose(accounts)
   }
   async function verifySender() {
     const sender = state.sender
@@ -270,20 +301,26 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const latest = await readPolicy(sender)
     if (state.sender === sender) state.policy = latest
   }
-  async function persistSettings(next = settings, optOut = false) {
+  async function persistSettings(next: Files["settings"], optOut = false, verify?: () => void) {
     if (!ready() || !disk || !queue.available) throw new Refusal("signed_out")
+    const cadence = settings.tickCadence
     if (member && optOut) await member.optOut(next)
-    else await disk.write("settings", next)
+    else await disk.write("settings", next, verify)
     if (!ready()) return
-    Object.assign(settings, next)
+    Object.assign(settings, next, { tickCadence: cadence === settings.tickCadence ? next.tickCadence : settings.tickCadence })
     tick.schedule()
+  }
+  async function pauseTicks() {
+    if (!ready() || !disk || !queue.available) return
+    if (member) return member.pauseTicks(settings)
+    return standalone?.write("settings", settings, undefined, latest => ({ ...latest, tickCadence: 0 }))
   }
   function problem(error: unknown) {
     if (!current()) return
     if (error instanceof Refusal && error.code === "charge_pending" && settings.tickCadence) {
       settings.tickCadence = 0
       tick.schedule()
-      void persistSettings().catch(() => {})
+      void pauseTicks().catch(() => {})
     }
     state.message = disk && !queue.available && ready() ? "Couldn’t verify saved approvals. Reload before continuing." :
       classifyRefusal(error) || (error instanceof Refusal ? error.message :
@@ -357,15 +394,17 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       const accounts = await readAccounts(input.connection_id, client)
       const sender = accounts.chosen
       if (!sender || sender.member_urn !== selected.member_urn) throw new Refusal("connection_required")
+      const verify = guardSender(sender)
       const [policy, rows] = await Promise.all([readPolicy(sender, client), listConversations(client, sender.member_urn)])
       if (!ready() || !queue.available) throw new Refusal("activity_conflict")
+      verify()
       try {
-        await member.saveTargeting({ ...settings, channel: { ...settings.channel, sender: sender.connection_id } }, input, deadline)
+        await member.saveTargeting({ ...settings, channel: { ...settings.channel, sender: sender.connection_id } }, input, deadline, verify)
       } catch {
         state.message = "Couldn’t save targeting. Reload to check the latest sender and preferences."
         throw new Refusal("activity_conflict")
       }
-      choose(accounts)
+      committedSender(accounts, verify)
       state.policy = policy
       displayInbox(rows)
     } finally { writing = false; state.busy = false; redraw() }
@@ -507,9 +546,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       try {
         const accounts = await readAccounts(id)
         if (accounts.chosen?.member_urn !== selected.member_urn) throw new Refusal("connection_required")
-        await persistSettings({ ...settings, channel: { ...settings.channel, sender: id } })
+        const verify = guardSender(accounts.chosen)
+        await persistSettings({ ...settings, channel: { ...settings.channel, sender: id } }, false, verify)
         if (!ready()) return
-        choose(accounts)
+        committedSender(accounts, verify)
         await refreshSender()
       } finally { writing = false }
       return
@@ -536,6 +576,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       next.learningThreshold = Number(result)
       if (next.learningThreshold !== settings.learningThreshold) target.drafts = new Map()
     } else return
+    if (action !== "cadence") next.tickCadence = settings.tickCadence
     try { await persistSettings(next, action === "learning" && !next.learningEnabled) } catch {
       throw new Error("Couldn’t save preferences. Reload and check your settings before continuing.")
     }

@@ -96,18 +96,24 @@ export function Folder<F extends object>(disk: Disk, plugin: string, session: st
     return value
   }
 
-  function write<K extends keyof F>(kind: K, value: F[K]) {
+  function write<K extends keyof F>(kind: K, value: F[K], verify?: () => void, merge?: (latest: F[K]) => F[K]) {
     const version = JSON.stringify(value)
     const result = (writes.get(disk) ?? Promise.resolve()).then(async () => {
-      const data = JSON.parse(version)
-      if (!validate(data, kind)) throw new Error("Invalid saved data")
       const file = await snapshot(kind)
       if (file.version !== versions.get(kind)) throw new Error("Saved drafts changed. Reload before continuing.")
+      const data = merge ? merge(JSON.parse(file.version || version)) : JSON.parse(version)
+      if (!validate(data, kind)) throw new Error("Invalid saved data")
       file.sessions[session] = data
       check()
-      const saved = await disk.WriteFileAsync(path(kind), JSON.stringify({ version: 1, sessions: file.sessions }), { createDirs: true })
-      if (!saved.ok) throw new Error("Couldn’t save changes")
-      versions.set(kind, version)
+      verify?.()
+      const expected = merge ? JSON.stringify(data) : version
+      try {
+        const saved = await disk.WriteFileAsync(path(kind), JSON.stringify({ version: 1, sessions: file.sessions }), { createDirs: true })
+        if (!saved.ok) throw new Error("Couldn’t save changes")
+      } catch (error) {
+        if (kind !== "settings" || (await snapshot(kind)).version !== expected) throw error
+      }
+      versions.set(kind, expected)
       check()
     })
     writes.set(disk, result.catch(() => {}))
