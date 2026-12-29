@@ -1,8 +1,8 @@
-import { applySequence, readSender, reconcileEnrollment, reconcileSequence, reviewEnrollment, reviewSequence, submitEnrollment, type Sender } from "../adapter"
+import { applySequence, readSender, reconcileEnrollment, reconcileSequence, reviewEnrollment, reviewSequence, submitEnrollment, temporaryRefusal, type Sender } from "../adapter"
 import { classifyRefusal, conversationName, dispatchReply, listConversations, pollReply, reviewReply, sameMessage } from "../inbox"
 import { Refusal } from "./contract"
 import type { Contract, Dispatch, Receipt } from "./types"
-import { activationFor, lockActivation, lockReply, lockRows, pendingReply, record, releaseUnsent, settleRows, type Activation, type Card, type Edit, type QueueStore, type Reply, type Settle } from "./queue"
+import { activationBlocked, lockActivation, lockReply, lockRows, needsAccountCheck, pendingReply, record, releaseUnsent, sameSender, settleRows, type Activation, type Card, type Edit, type QueueStore, type Reply, type Settle } from "./queue"
 import { noPersonalMessage, policySummary, sequenceSummary, type Panel } from "./panel"
 
 export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof QueueStore>, random: () => string,
@@ -53,14 +53,13 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       active(latest.sender)
       return latest.learningAvailable
     }
-    async function beforeSend(retry: boolean, personal: boolean) {
+    async function beforeSend(personal: boolean, recheck?: () => Promise<void>) {
       try {
         personalRequest = personal
         active()
-        if (retry) {
-          const available = await verify()
-          if (personal && !available) throw updated()
-        }
+        const available = await verify()
+        if (personal && (!available || !eligible())) throw updated()
+        await recheck?.()
         if (personal) {
           await verifyLearning()
           if (!eligible()) throw updated()
@@ -121,7 +120,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
         if (personal && !eligible()) throw updated()
         lockRows(q, key, request, review.sender.member_urn)
       })
-    }, (key, rows) => save(q => settleRows(q, key, rows)), eligible, (_, retry, personal) => beforeSend(retry, personal), dispatch))
+    }, (key, rows) => save(q => settleRows(q, key, rows)), eligible, (_, _retry, personal) => beforeSend(personal), dispatch))
     if (review.skipped.length) {
       const skip = new Set(review.skipped.map(c => c.row_id))
       await store.update(q => {
@@ -137,8 +136,8 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
   }
 
   async function activate(card: Activation) {
-    const { active, beforeSend } = approval(card.review.sender)
-    if (card.state !== "new" || store.value.activations.some(a => a.state === "checking" && activationFor(a, card.review.sender))) throw updated()
+    const { active, beforeSend } = approval(card.review.sender, () => !store.locks?.sequence(card.review.sender.member_urn, card.revision))
+    if (card.state !== "new" || activationBlocked(store.value, card, temporaryRefusal)) throw updated()
     const review = await reviewSequence(api, card.sender, card.review)
     if (JSON.stringify(review) !== JSON.stringify(card.review)) throw updated()
     active(review.sender)
@@ -150,8 +149,8 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     const outcome = await submission(active, async (lock, save, dispatch) => {
       const result = await applySequence(api, review, key, (id, request) => lock(id, q => {
         active()
-        lockActivation(q, card, id, request)
-      }), retry => beforeSend(retry, false), dispatch)
+        lockActivation(q, card, id, request, temporaryRefusal)
+      }), () => beforeSend(false), dispatch)
       await save(q => {
         const entry = q.activations.find(a => a.key === key)
         if (!entry || entry.state !== "checking") throw updated()
@@ -199,7 +198,8 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     if (!selected || !thread || !sender || pendingReply(store.value, sender.connection_id, thread.conversation_urn, sender.member_urn)) throw updated()
     const preview = reviewReply(sender, thread, panel.reply.Text())
     const { active, verify, beforeSend, enabled, eligible, start } = approval(sender, () =>
-      thread === panel.thread && preview.body === panel.reply.Text() && selected === panel.selected)
+      thread === panel.thread && preview.body === panel.reply.Text() && selected === panel.selected &&
+      !store.locks?.reply(sender.member_urn, thread.conversation_urn, thread.newest_urn))
     if (enabled) await verifyLearning()
     const optedIn = enabled && await verify() && eligible()
     const exact = `From ${sender.display_name} · ${sender.member_urn}\nTo ${conversationName(selected)} · ${selected.recipient_urn}\n\n${preview.body}`
@@ -208,23 +208,27 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     active()
     if (enabled) await verifyLearning()
     const available = await verify()
-    const inbox = await listConversations(api, sender.member_urn, { start })
-    active()
     const args = optedIn && available && eligible() ? reviewReply(sender, thread, preview.body, true) : preview
-    const latest = inbox.find(row => row.urn === args.conversation_urn && row.recipient_urn === selected.recipient_urn)
     const anchor = thread.messages.at(-1)
-    const last = latest?.last_message
-    if (latest?.pending?.some(message => message.state === "send_unknown")) {
-      panel.conversations = inbox
-      panel.selected = latest
-      panel.thread = { ...thread, deliveryUncertain: true }
-      throw new Refusal("send_unknown")
+    const checkConversation = async () => {
+      const inbox = await listConversations(api, sender.member_urn, { start })
+      active()
+      const latest = inbox.find(row => row.urn === args.conversation_urn && row.recipient_urn === selected.recipient_urn)
+      const last = latest?.last_message
+      if (latest?.pending?.some(message => message.state === "send_unknown")) {
+        panel.conversations = inbox
+        panel.selected = latest
+        panel.thread = { ...thread, deliveryUncertain: true }
+        throw new Refusal("send_unknown")
+      }
+      if (!last || conversationName(latest) !== conversationName(selected) || !sameMessage(last, anchor) ||
+          last.conversation_urn !== args.conversation_urn || last.recipient_urn !== selected.recipient_urn ||
+          last.urn === latest.invitation_context?.provider_message_urn) {
+        panel.thread = undefined
+        throw new Refusal("conversation_changed")
+      }
     }
-    if (!last || conversationName(latest) !== conversationName(selected) || !sameMessage(last, anchor) ||
-        last.conversation_urn !== args.conversation_urn || last.recipient_urn !== selected.recipient_urn) {
-      panel.thread = undefined
-      throw new Refusal("conversation_changed")
-    }
+    await checkConversation()
     const key = keys()
     if (args.voice_confirmation) await verifyLearning()
     let result = await submission(start, async (lock, save, dispatch) => {
@@ -234,9 +238,14 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
         lockReply(q, key, args, sender.member_urn)
       })
       let receipt: Receipt
+      let withheld: unknown
       try {
-        receipt = await dispatchReply(api, args, key, retry => beforeSend(retry, !!args.voice_confirmation), dispatch)
+        receipt = await dispatchReply(api, args, key, () => beforeSend(!!args.voice_confirmation, async () => {
+          try { await checkConversation() }
+          catch (error) { withheld = error; throw error }
+        }), dispatch)
       } catch (e) {
+        if (withheld) throw withheld
         if (e instanceof Refusal && (e.code === "conversation_changed" || e.code === "activity_conflict")) {
           panel.thread = undefined
           panel.reply.SetText("")
@@ -264,20 +273,33 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
 
   const checking = new Set<string>()
   async function check(sender: Sender) {
-    if (checking.has(sender.member_urn)) return
-    checking.add(sender.member_urn)
+    const key = JSON.stringify([sender.member_urn, sender.connection_id, revision()])
+    if (checking.has(key)) return
+    checking.add(key)
     try { await reconcile(sender) }
-    finally { checking.delete(sender.member_urn) }
+    finally { checking.delete(key) }
   }
   async function checkActivation(a: Activation, sender = a.review.sender) {
-    if (a.state !== "checking" || !a.request) return
-    const result = await reconcileSequence(api, a.request, a.review.sender, a.conflictRevision, sender)
-    await store.settle(q => {
-      const entry = q.activations.find(row => row.key === a.key && row.state === "checking")
-      if (!entry || entry.conflictRevision !== a.conflictRevision) return
+    const before = revision()
+    const current = () => before !== undefined && before === revision() && sameSender(sender, panel.sender)
+    const changed = needsAccountCheck(a, sender)
+    if ((!changed && a.state !== "checking") || !a.request || !current()) return
+    const superseded = (rows: Activation[]) => changed && rows.some(row => row.key !== a.key &&
+      row.review.sender.member_urn === sender.member_urn && (row.state === "checking" || row.revision > a.revision ||
+        row.revision === a.revision && row.state !== "new" && !temporaryRefusal(row)))
+    if (superseded(store.value.activations)) return
+    const result = await reconcileSequence(api, a.request, a.review.sender, changed ? 0 : a.conflictRevision, sender)
+    if (!current()) return
+    await store.update(q => {
+      const entry = q.activations.find(row => row.key === a.key)
+      if (!entry || JSON.stringify(entry) !== JSON.stringify(a) || superseded(q.activations) ||
+          (!changed && result.state === "checking")) return
       delete entry.conflictRevision
+      delete entry.restage
+      delete entry.offConnection
       Object.assign(entry, result)
-    })
+      if (result.restage) entry.offConnection = sender.connection_id
+    }, () => { if (!current()) throw updated() })
   }
   async function reconcile(sender: Sender) {
     const { enrollments, cards, activations } = store.value

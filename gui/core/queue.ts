@@ -8,10 +8,14 @@ export type Card = EnrollmentRow & { connection_id: string; state: RowResult["st
 type Enrollment = { key: string; sender_urn: string; request: Input; ids: string[] }
 export type Activation = {
   revision: number; sender: string; review: SequenceReview; state: "new" | SequenceResult["state"]
-  detail: string; key?: string; request?: Input; restage?: true; conflictRevision?: number
+  detail: string; key?: string; request?: Input; restage?: true; conflictRevision?: number; offConnection?: string
 }
 export type Reply = { key: string; args: ReplyArgs; receipt: Receipt; sender_urn?: string }
 export type Queue = { cards: Card[]; activations: Activation[]; replies: Reply[]; enrollments: Enrollment[] }
+export interface ProfileLocks {
+  reply(member: string, conversation: string, anchor: string): boolean
+  sequence(member: string, revision: number): boolean
+}
 export type Files = { queue: Queue; icp: ICP | null; settings: Settings }
 export const blank = (): Queue => ({ cards: [], activations: [], replies: [], enrollments: [] })
 export const text = (value: unknown): value is string => typeof value === "string" && !!value.trim()
@@ -90,6 +94,7 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
         !a.review.steps.every(s => steps.includes(s) && text(a.review.templates?.[s]) && text(a.review.previews?.[s])) ||
         !["new", "checking", "blocked", "applied"].includes(a.state) ||
         (a.restage !== undefined && (a.restage !== true || a.state !== "blocked")) ||
+        (a.offConnection !== undefined && (!text(a.offConnection) || !a.restage)) ||
         (a.conflictRevision !== undefined && (a.state !== "checking" || !Number.isSafeInteger(a.conflictRevision) || a.conflictRevision < 0)) ||
         (a.state === "new" ? a.key !== undefined || a.request !== undefined :
           !a.key || !unique(a.key) || !record(a.request) || !exactActivation(a, a.request))) return false
@@ -129,10 +134,22 @@ export function activationFor(a: Activation, sender: Sender) {
   return a.sender === sender.connection_id || a.review.sender.member_urn === sender.member_urn
 }
 
-export function lockActivation(q: Queue, card: Activation, key: string, request: Input) {
+export function needsAccountCheck(a: Activation, sender: Sender) {
+  return a.state === "blocked" && a.restage && a.detail === "This account has no sequence. Ask Ollie to prepare a new sequence review." &&
+    (a.offConnection ?? a.sender) !== sender.connection_id
+}
+
+export function activationBlocked(q: Queue, card: Activation, temporary = (a: Activation) => a.restage === true) {
+  return q.activations.some(a => activationFor(a, card.review.sender) && (a.state === "checking" ||
+    a.revision > card.revision || a.revision === card.revision && a.state !== "new" &&
+    (a.state !== "blocked" || a.review.sender.member_urn !== card.review.sender.member_urn ||
+      needsAccountCheck(a, card.review.sender) || !temporary(a))))
+}
+
+export function lockActivation(q: Queue, card: Activation, key: string, request: Input, temporary?: (a: Activation) => boolean) {
   const entry = q.activations.find(a => a.sender === card.sender && a.revision === card.revision)
   if (!entry || entry.state !== "new" || JSON.stringify(entry) !== JSON.stringify(card) || !exactActivation(entry, request) ||
-      q.activations.some(a => a.state === "checking" && activationFor(a, card.review.sender))) throw locked()
+      activationBlocked(q, card, temporary)) throw locked()
   Object.assign(entry, { key, request, state: "checking" })
 }
 
@@ -218,28 +235,103 @@ export type SaveQueue = (q: Queue, verify?: () => void) => Promise<void | "cance
 export type Edit = (q: Queue) => void
 export type Settle = (edit: Edit) => Promise<void>
 
+type LocalWrite = (q: Queue, verify?: () => void, merge?: (latest: Queue) => Queue) => ReturnType<SaveQueue>
+
+function deferredEdits(before: Queue, after: Queue) {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+  const edits: Edit[] = []
+  const replies = new Map(after.replies.map(r => [r.key, r]))
+  for (const prior of before.replies) {
+    const { key, receipt } = prior
+    if (receipt.state === "sent" || receipt.state === "blocked") continue
+    const next = replies.get(key)
+    if (next) {
+      if (same(receipt, next.receipt) || !same(prior, { ...next, receipt }) ||
+          (receipt.receiptId && receipt.receiptId !== next.receipt.receiptId) ||
+          (receipt.runId && receipt.runId !== next.receipt.runId)) continue
+    } else if (receipt.state !== "checking" || receipt.receiptId || after.replies.length >= before.replies.length) continue
+    edits.push(q => {
+      const saved = q.replies.find(r => r.key === key)
+      if (!saved || !same(saved, prior)) return
+      if (next) saved.receipt = next.receipt
+      else releaseUnsent(q, key)
+    })
+  }
+  for (const prior of before.activations) {
+    const { key } = prior
+    if (!key || prior.state !== "checking") continue
+    const next = after.activations.find(a => a.sender === prior.sender && a.revision === prior.revision)
+    if (!next || same(next, prior) || !same(next.review, prior.review)) continue
+    if (next.state === "new") {
+      if (!same(next, { ...prior, state: "new", key: undefined, request: undefined })) continue
+    } else if (next.key !== key || !same(next.request, prior.request)) continue
+    edits.push(q => {
+      const saved = q.activations.find(a => a.key === key)
+      if (!saved || !same(saved, prior)) return
+      if (next.state === "new") return releaseUnsent(q, key)
+      saved.state = next.state
+      saved.detail = next.detail
+      if (next.restage) saved.restage = true
+      if (next.conflictRevision === undefined) delete saved.conflictRevision
+      else saved.conflictRevision = next.conflictRevision
+    })
+  }
+  const batches = new Map(after.enrollments.map(e => [e.key, e]))
+  const original = new Map(before.cards.map(c => [c.row_id, c]))
+  const cards = new Map(after.cards.map(c => [c.row_id, c]))
+  for (const batch of before.enrollments) {
+    const { key, ids } = batch
+    const next = batches.get(key)
+    if (next && !same(batch, next)) continue
+    const rows = new Map<string, Card>()
+    const results: RowResult[] = []
+    for (const row_id of ids) {
+      const prior = original.get(row_id)
+      const card = cards.get(row_id)
+      if (prior?.state !== "checking" || !card || same(prior, card)) continue
+      const { state, detail, restage } = card
+      if (next) {
+        if (state === "new" || card.key !== key || !same(card, { ...prior, state, detail, restage })) continue
+        results.push({ row_id, state, detail, restage })
+      } else if (!same(card, { ...prior, state: "new", key: undefined })) continue
+      rows.set(row_id, prior)
+    }
+    if (!rows.size || (!next && rows.size !== ids.length)) continue
+    edits.push(q => {
+      if (!same(batch, q.enrollments.find(e => e.key === key))) return
+      const matches = new Set(q.cards.filter(c => c.key === key && same(c, rows.get(c.row_id))).map(c => c.row_id))
+      if (next) settleRows(q, key, results.filter(r => matches.has(r.row_id)))
+      else if (matches.size === ids.length) releaseUnsent(q, key)
+    })
+  }
+  return edits
+}
+
 export function LocalQueues() {
   const saving = new Map<string, Promise<void>>()
-  const pending = new Map<string, { before: string; after: Queue }[]>()
-  return (key: string, current: () => boolean, read: () => Promise<Queue>, write: SaveQueue) => {
+  const pending = new Map<string, Edit[]>()
+  return (key: string, current: () => boolean, read: () => Promise<Queue>, write: LocalWrite) => {
     let version = ""
     async function load() {
       await saving.get(key)
-      let value = await read()
+      const value = await read()
       version = JSON.stringify(value)
-      for (const change of pending.get(key) ?? []) {
-        if (version !== change.before) continue
-        await save(change.after)
-        value = change.after
+      const edits = pending.get(key)
+      if (!edits) return value
+      const merge = (latest: Queue) => {
+        for (const edit of edits) edit(latest)
+        return latest
       }
-      if (current()) pending.delete(key)
-      return value
+      const next = merge(JSON.parse(version))
+      if (JSON.stringify(next) !== version) await save(next, undefined, merge)
+      if (current() && pending.get(key) === edits) pending.delete(key)
+      return next
     }
-    async function save(q: Queue, verify?: () => void) {
+    async function save(q: Queue, verify?: () => void, merge?: (latest: Queue) => Queue) {
       const expected = JSON.stringify(q)
       let attempted = false
       try {
-        await write(q, () => { verify?.(); attempted = true })
+        await write(q, () => { verify?.(); attempted = true }, merge)
       } catch (error) {
         if (!attempted) throw error
         if (current()) {
@@ -255,17 +347,18 @@ export function LocalQueues() {
       if (!current()) throw locked()
       const result = schedule(async q => {
         const before = version
+        let failure
         if (current()) {
           try {
             const result = await save(q)
             if (current() || !result) return result
           }
-          catch (error) { if (current()) throw error }
+          catch (error) { failure = error }
         }
-        const changes = pending.get(key) ?? []
-        changes.push({ before, after: q })
-        pending.set(key, changes)
         version = JSON.stringify(q)
+        const edits = deferredEdits(JSON.parse(before), JSON.parse(version))
+        if (edits.length) pending.set(key, [...(pending.get(key) ?? []), ...edits])
+        if (failure && current()) throw failure
       })
       const done = Promise.all([saving.get(key), result.catch(() => {})]).then(() => {
         if (saving.get(key) === done) saving.delete(key)
@@ -278,7 +371,7 @@ export function LocalQueues() {
 }
 
 export function QueueStore(write: SaveQueue, current: () => boolean, changed: () => void,
-    finish?: (schedule: (save: SaveQueue) => Promise<void>) => Promise<void>) {
+    finish?: (schedule: (save: SaveQueue) => Promise<void>) => Promise<void>, history?: { readonly locks?: ProfileLocks }) {
   let queue = blank()
   let writing = Promise.resolve()
   let available = false
@@ -317,7 +410,7 @@ export function QueueStore(write: SaveQueue, current: () => boolean, changed: ()
     return result
   }
   function settle(edit: Edit) { return reserve(save => save(edit)) }
-  return { get value() { return queue }, get available() { return available }, update, reserve, settle,
+  return { get value() { return queue }, get available() { return available }, get locks() { return history?.locks }, update, reserve, settle,
     start(q: Queue) {
       if (available || !current()) throw locked()
       queue = { ...q, activations: recoverActivations(q.activations) }

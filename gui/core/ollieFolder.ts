@@ -1,4 +1,4 @@
-import type { Files, SaveQueue } from "./queue"
+import type { Files, ProfileLocks, SaveQueue } from "./queue"
 
 const script = String.raw`
 import fcntl, hashlib, json, os, secrets, stat, sys, time
@@ -200,9 +200,40 @@ export function pendingTargeting(directory: string) {
   return writes.icp.get(directory)
 }
 
+function profileLocks(session: string, legacy: string, sessions: Record<string, Files["queue"]>): ProfileLocks {
+  const replies: { member?: string; conversation: string; sent?: string }[] = []
+  const sequences = new Map<string, number>()
+  for (const [key, prior] of Object.entries(sessions)) {
+    if (key === legacy || key === session) continue
+    let parts
+    try { parts = JSON.parse(key) } catch { continue }
+    if (!Array.isArray(parts) || parts.length !== 4 || typeof parts[3] !== "string" ||
+        !parts[3] || JSON.stringify(parts.slice(0, 3)) !== session) continue
+    if (Array.isArray(prior?.replies)) for (const reply of prior.replies) {
+      if (!reply?.args?.conversation_urn || reply.receipt?.state === "blocked") continue
+      replies.push({ member: reply.sender_urn, conversation: reply.args.conversation_urn,
+        sent: reply.receipt?.state === "sent" ? reply.args.anchor_message_urn || reply.args.expected_inbound_urn : undefined })
+    }
+    if (Array.isArray(prior?.activations)) for (const a of prior.activations) {
+      const member = a?.review?.sender?.member_urn
+      if (!a?.key || !member || a.state === "new") continue
+      if (a.state === "checking") sequences.set(member, Infinity)
+      else if (a.state === "applied" || (a.state === "blocked" && !a.restage)) {
+        sequences.set(member, Math.max(sequences.get(member) ?? 0, a.revision))
+      }
+    }
+  }
+  return {
+    reply: (member, conversation, anchor) => replies.some(r => r.conversation === conversation &&
+      (!r.member || r.member === member) && (!r.sent || r.sent === anchor)),
+    sequence: (member, revision) => (sequences.get(member) ?? 0) >= revision,
+  }
+}
+
 export function OllieFolder(process: ProcessService, directory: string, session: string, current: () => boolean,
     validate: (value: Files[keyof Files], kind: keyof Files) => boolean, legacy?: string) {
   const saved = new Map<keyof Files, { version: string; sessions: Record<string, unknown> }>()
+  let locks: ProfileLocks | undefined
   const preference = JSON.stringify([directory, session, legacy])
   let identity: string[] | undefined
   let writing = Promise.resolve()
@@ -257,6 +288,7 @@ export function OllieFolder(process: ProcessService, directory: string, session:
         activations: [...value.activations, ...prior.activations.filter((a: Files["queue"]["activations"][number]) => a.key)] }
       if (!validate(value, name)) throw new Error("Invalid saved data")
     }
+    if (remember && name === "queue" && legacy) locks = profileLocks(session, legacy, data.sessions)
     if (remember) saved.set(name, { version, sessions: data.sessions })
     return value
   }
@@ -359,5 +391,6 @@ export function OllieFolder(process: ProcessService, directory: string, session:
   function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>, deadline: number, verify?: () => void) {
     return commit([["settings", settings], ["icp", icp]], { deadline: deadline - 1000, verify })
   }
-  return { read, write, saveTargeting, finishSettlement, optOut, pauseTicks, optOutFailed: () => failedOptOut.has(preference) }
+  return { read, write, saveTargeting, finishSettlement, optOut, pauseTicks, optOutFailed: () => failedOptOut.has(preference),
+    get locks() { return locks } }
 }

@@ -11,13 +11,13 @@ import { Voice } from "./voice"
 import { Settings, allowed } from "./settings"
 import { Tokens, tokens } from "./tokens"
 import { Relay, type Target } from "./chat"
-import { blank, blockedReply, LocalQueues, pendingReply, QueueStore, sameSender, text, validFile, type Files, type ICP } from "./queue"
+import { activationBlocked, blank, blockedReply, LocalQueues, pendingReply, QueueStore, sameSender, text, validFile, type Files, type ICP } from "./queue"
 import { Approvals } from "./review"
 import { LinkedInView } from "./linkedInView"
 import type { Action, Filter, Panel, SenderChoice, Tab } from "./panel"
-import { citedSignal, rank, validateLead, type Policy } from "../adapter"
+import { citedSignal, rank, temporaryRefusal, validateLead, type Policy } from "../adapter"
 import { classifyRefusal, conversationKey, conversationName, inboxCounts, listConversations, markConversation, readThread,
-  refreshInbox, replyMode, sameMessage, type Conversation, type InboxFilter, type Message } from "../inbox"
+  refreshInbox, replyMode, sameAnchor, sameMessage, type Conversation, type InboxFilter, type Message } from "../inbox"
 
 interface Team {
   register(teammate: Teammate): string
@@ -74,7 +74,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate, legacy) : undefined
   const standalone = !member && !auth.camp ? Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate,
     file => ctx.GetService("Store").Memory(JSON.stringify([directory, file]), false)) : undefined
-  const local = standalone && localQueues(key, ready, () => standalone.read("queue", blank()), (q, verify) => standalone.write("queue", q, verify))
+  const local = standalone && localQueues(key, ready, () => standalone.read("queue", blank()),
+    (q, verify, merge) => standalone.write("queue", q, verify, merge))
   const disk = member ?? standalone
   const api = watch(Contract(blueprint, Transport(auth, current)))
   const settings = Settings(blueprint)
@@ -101,22 +102,25 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const queue = QueueStore(local?.save ?? (async (q, verify) => {
     if (!member) throw new Refusal("connection_required")
     return member.write("queue", q, verify)
-  }), ready, redraw, member?.finishSettlement ?? local?.finishSettlement)
+  }), ready, redraw, member?.finishSettlement ?? local?.finishSettlement, member)
   function redraw() {
     if (!current() || disposed) return
     const sender = state.sender
     const id = sender?.connection_id
     state.cards = rank(queue.value.cards.filter(row => row.connection_id === id))
-    state.activations = sender ? queue.value.activations.filter(a => a.state === "new" ? sameSender(a.review.sender, sender) :
+    state.activations = sender ? queue.value.activations.filter(a => a.state === "new" ?
+      sameSender(a.review.sender, sender) && !queue.locks?.sequence(sender.member_urn, a.revision) &&
+      !activationBlocked(queue.value, a, temporaryRefusal) :
       a.review.sender.member_urn === sender.member_urn) : []
     state.pending = id && state.thread ? pendingReply(queue.value, id, state.thread.conversation_urn, sender.member_urn) : undefined
+    state.earlierReply = !!(sender && state.thread && queue.locks?.reply(sender.member_urn, state.thread.conversation_urn, state.thread.newest_urn))
     state.blocked = id && state.thread && !state.pending ?
       blockedReply(queue.value, id, state.thread.conversation_urn, state.thread.newest_urn, sender.member_urn) : undefined
     state.badge = ready() ? state.cards.filter(c => c.state === "new").length + inboxCounts(state.conversations)["Waiting on you"] : 0
     refresh()
   }
   const visible = () => ready() && !disposed && layout.PanelState("main") === "visible"
-  const editable = () => visible() && queue.available && !state.review && !state.pending && state.tab === "Inbox" &&
+  const editable = () => visible() && queue.available && !state.review && !state.pending && !state.earlierReply && state.tab === "Inbox" &&
     !!state.thread && !!replyMode(state.thread) && !!state.sender?.can_send && state.tools.has("smore_submit_linkedin_message")
   const voice = Voice(ctx.GetService("Audio"), ctx.GetService("Server"), directory, editable, () => {
     state.recording = voice.recording
@@ -553,9 +557,18 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       return
     }
     if (action === "mark" && state.selected && (id === "done" || id === "waiting_on_us")) {
-      const guard = inboxSender(state.selected.sender_urn)
-      const row = await markConversation(api, state.selected, id, guard)
-      guard.start()
+      const selected = state.selected
+      const guard = inboxSender(selected.sender_urn)
+      const latest = () => {
+        guard.start()
+        const row = state.conversations.find(c => conversationKey(c) === conversationKey(selected))
+        if (!row || !sameAnchor(selected, row) || state.selected !== selected) throw new Refusal("conversation_changed")
+        if (id === "done" && row.pending?.some(p => p.state === "send_unknown")) throw new Refusal("send_unknown")
+        return row
+      }
+      const marked = await markConversation(api, selected, id, { ...guard, start: latest })
+      const row = { ...latest(), conversation_state: marked.conversation_state, needs_reply: marked.needs_reply,
+        conversation_state_at: marked.conversation_state_at, conversation_state_by: marked.conversation_state_by }
       inboxVersion++
       state.conversations = state.conversations.map(c => conversationKey(c) === conversationKey(row) ? row : c)
       state.selected = row
@@ -695,7 +708,7 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
       signal.Fire()
     }
     const auth = Grant(blueprint, ctx.GetService("Secrets"), ctx.GetService("Http"), loopback(ctx.GetService("Process")),
-      url => ctx.GetService("System").OpenExternal(url), () => route(false), account, () => camp.Get()?.openAccount())
+      url => ctx.GetService("System").OpenExternal(url), () => route(false), account, () => camp.Get()?.openAccount(), ctx.GetService("Store"))
     async function bind(directory: string, id: string, member: () => boolean, discovery: boolean) {
       if (!member()) return
       if (!owner || owner.directory !== directory || owner.id !== id || !owner.member?.()) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { execFileSync, spawnSync } from "node:child_process"
-import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, linkSync, mkdirSync as make, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync as write } from "node:fs"
 import { join, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { blueprint } from "../gui/blueprint.ts"
@@ -12,6 +12,8 @@ import { chatTools } from "../gui/core/evidence.ts"
 
 const checkout = resolve(import.meta.dirname, "..")
 const read = (file: string) => readFileSync(file, "utf8")
+const mkdirSync = (path: string, options?: { recursive: true }) => make(path, { ...options, mode: 0o700 })
+const writeFileSync = (path: string, content: string) => write(path, content, { mode: 0o600 })
 const python = { async RunAsync(spec: ProcessSpec) {
   assert.equal(spec.program, "openwork-python")
   const result = spawnSync(process.env.PYTHON312 || "python3", spec.args ?? [], {
@@ -34,6 +36,7 @@ test("the member folder preserves other workspaces across multi-part reads and r
     assert.equal(await first.read("icp", null), null)
     assert.equal(await stale.read("icp", null), null)
     await first.write("icp", icp)
+    assert.equal(statSync(local).mode & 0o777, 0o700)
     assert.equal(statSync(file).mode & 0o777, 0o600)
     await assert.rejects(stale.write("icp", { ...icp, connection_id: "two" }))
     const second = open("b")
@@ -410,6 +413,7 @@ async function mountedWindow(run: (f: Desktop) => Promise<void>, limited: boolea
     }
     for (const kind of ["queue", "settings", "icp"]) if (existsSync(f.path(kind))) {
       const file = read(f.path(kind))
+      assert.equal(statSync(f.path(kind)).mode & 0o777, 0o600)
       assert.ok(!file.includes(f.access))
       assert.ok(!file.includes(f.refresh))
       assert.deepEqual(Object.keys(JSON.parse(file).sessions), kind === "queue" ? queueSessions(f) : [f.session])
@@ -3332,11 +3336,16 @@ for (const stage of ["reply", "targeting"]) for (const at of ["page", "renewal"]
         await observeSender(f, change)
       } finally { pause.release(); await flush() }
       const allowed = change === "same"
-      assert.equal(f.sent(tool).length - count, Number(at === "page") + Number(allowed))
+      const checks = allowed && stage === "reply" ? 2 : 1
+      assert.equal(f.sent(tool).length - count, checks * (Number(at === "page") + Number(allowed)))
       if (renewal) {
         assert.equal(renewal.renewals(), 1)
-        assert.equal(renewal.attempts.length, 1 + Number(allowed))
+        assert.equal(renewal.attempts.length, 1 + Number(allowed) * checks)
         if (allowed) assert.deepEqual(renewal.attempts[1].json, renewal.attempts[0].json)
+        if (checks === 2) {
+          assert.deepEqual(renewal.attempts[2].json.params, renewal.attempts[0].json.params)
+          assert.notEqual(renewal.attempts[2].json.id, renewal.attempts[0].json.id)
+        }
       }
       assert.equal(f.sent("smore_submit_linkedin_message").length, Number(stage === "reply" && allowed))
       if (id) {
@@ -4657,7 +4666,7 @@ for (const timing of ["before", "during", "after", "lost acknowledgement"]) for 
       assert.deepEqual(Object.keys(saved).sort(), [...new Set([a.session, session])].sort())
       assert.equal(saved[session].replies.find(r => r.args.conversation_urn === second)?.key, b.sent(tool)[0].idempotency_key)
       const first = saved[a.session].replies.find(r => r.key === a.sent(tool)[0].idempotency_key)
-      assert.equal(first?.receipt.state, timing === "before" && !otherSession ? "checking" : "sent")
+      assert.deepEqual(first?.receipt, { state: "sent", receiptId: ack.reply_id, runId: ack.run_id })
       assert.equal(a.sent(tool).length, 1)
     } finally {
       Date.now = now
@@ -5123,9 +5132,9 @@ import { cpSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 process.chdir(join(import.meta.dir, ".."))
 const args = process.argv.slice(2)
-writeFileSync("args.json", JSON.stringify(args))
+writeFileSync("args.json", JSON.stringify(args), { mode: 0o600 })
 cpSync(join(args[0], "gui"), "plugins/smore-linkedin", { recursive: true })
-writeFileSync("THIRD_PARTY_NOTICES.md", readFileSync("fixture.md"))
+writeFileSync("THIRD_PARTY_NOTICES.md", readFileSync("fixture.md"), { mode: 0o600 })
 `
       writeFileSync(script, copy)
       const sync = () => syncCamp(repo, camp)
@@ -5142,7 +5151,7 @@ writeFileSync("THIRD_PARTY_NOTICES.md", readFileSync("fixture.md"))
       writeFileSync(fixture, expected.replace(commit, "old"))
       assert.throws(sync, /notice/)
       writeFileSync(fixture, expected)
-      writeFileSync(script, copy + 'writeFileSync("plugins/smore-linkedin/init.ts", "export const changed = true")\n')
+      writeFileSync(script, copy + 'writeFileSync("plugins/smore-linkedin/init.ts", "export const changed = true", { mode: 0o600 })\n')
       assert.throws(sync, /differ/)
       writeFileSync(script, copy)
       const ignored = join(repo, "gui/ignored.ts")
@@ -5162,5 +5171,1295 @@ writeFileSync("THIRD_PARTY_NOTICES.md", readFileSync("fixture.md"))
       writeFileSync(join(repo, "gui/init.ts"), "export const changed = true\n")
       assert.throws(sync, /Commit/)
     } finally { rmSync(temp, { recursive: true, force: true }) }
+  })
+}
+
+async function confirmDispatch(f: Desktop, action: string, timing: string, unchanged: boolean, change: () => void) {
+  const tool = await reviewAction(f, action)
+  const prior = existsSync(f.path("queue")) ? f.queue() : blank()
+  const state = (q: Queue) => (q.replies[0]?.receipt ?? q.cards[0] ?? q.activations[0])?.state
+  if (action === "reply") {
+    const receipt = { reply_id: "reply", run_id: "approved" }
+    f.responses[tool] = () => receipt
+    f.responses.smore_get_linkedin_reply = () => ({ ...receipt, delivery: "sent",
+      conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming" })
+  } else if (action === "enrollment") {
+    f.responses[tool] = () => ({ campaign_id: "campaign", revision: 5, batch_id: "batch", batch_enrollment_id: "added",
+      added_row_ids: [prior.cards[0].row_id], already_present_row_ids: [], conflicting_row_ids: [], blocked_row_ids: [] })
+  }
+  const lock = gate(), token = gate()
+  const auth = timing === "OAuth renewal" ? renewOn(f, tool, () => token.wait) : undefined
+  const service = f.ctx.GetService("Process")
+  const run = service.RunAsync
+  let held = false
+  Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+    const result = await run(spec)
+    if (!held && JSON.parse(spec.stdin!).updates?.[0]?.name === "queue" && state(f.queue()) === "checking") {
+      held = true
+      await lock.wait
+    }
+    return result
+  } })
+  const start = f.calls.length
+  let request: unknown
+  try {
+    await f.press("confirm")
+    assert.ok(held)
+    const checks = f.calls.slice(start).map(c => c.json.params.name)
+    assert.ok(checks.includes("smore_list_linkedin_connections"))
+    if (action === "reply") assert.ok(checks.includes("smore_list_linkedin_conversations"))
+    const saved = f.queue()
+    assert.equal(state(saved), "checking")
+    const reply = saved.replies[0]
+    request = reply ? { ...reply.args, idempotency_key: reply.key } : saved.enrollments[0]?.request ?? saved.activations[0].request
+    if (auth) {
+      assert.equal(auth.attempts.length, 0)
+      lock.release()
+      await flush()
+      assert.equal(auth.renewals(), 1)
+      assert.equal(auth.attempts.length, 1)
+      assert.deepEqual(auth.attempts[0].json.params.arguments, request)
+      assert.deepEqual(f.queue(), saved)
+    }
+    assert.deepEqual(f.sent(tool), [])
+    change()
+  } finally { lock.release(); token.release(); await flush() }
+  if (auth) {
+    assert.equal(auth.renewals(), 1)
+    assert.equal(auth.attempts.length, unchanged ? 2 : 1)
+    if (unchanged) assert.deepEqual(auth.attempts[1].json, auth.attempts[0].json)
+    if (action !== "sequence") for (const attempt of auth.attempts) {
+      assert.equal(attempt.headers?.["Idempotency-Key"], attempt.json.params.arguments.idempotency_key)
+    }
+  }
+  assert.deepEqual(f.sent(tool), unchanged ? [request] : [])
+  if (unchanged) assert.equal(state(f.queue()), action === "reply" ? "sent" : action === "enrollment" ? "enrolled" : "applied")
+  else {
+    assert.deepEqual(f.dispatched, [])
+    assert.deepEqual(f.sent("smore_get_linkedin_reply"), [])
+    assert.deepEqual(f.queue(), prior)
+  }
+  return tool
+}
+
+for (const timing of ["initial lock", "OAuth renewal"]) {
+  for (const action of ["sequence", "enrollment", "reply"]) for (const change of ["replacement", "disconnected", "renamed", "unchanged"]) {
+    test(`Approval dispatch ${action === "sequence" ? "activation" : action} during ${timing}: ${change} sender`, () => windowTest(async f => {
+      const list = "smore_list_linkedin_connections"
+      const original = f.responses[list]
+      const sender = { ...f.sender }
+      if (change === "replacement") sender.member_urn = "urn:li:fsd_profile:replacement"
+      if (change === "disconnected") sender.status = "disconnected"
+      if (change === "renamed") sender.display_name = "Morgan Pat"
+      let checked = false
+      const tool = await confirmDispatch(f, action, timing, change === "unchanged", () => {
+        f.responses[list] = () => { checked = true; return { connections: [sender] } }
+      })
+      assert.ok(checked)
+      if (change === "unchanged") return
+      if (action === "reply") assert.equal(f.control("reply:input").editor!.Text(), "Monday works.")
+      f.responses[list] = original
+      await f.press("reload")
+      if (action === "reply") await reviewSam(f)
+      else await f.press(action === "sequence" ? "sequence:8" : "batch")
+      await f.press("cancel")
+      assert.deepEqual(f.sent(tool), [])
+    }))
+  }
+
+  for (const change of ["same URN edit", "send_unknown", "unchanged"]) {
+    test(`Reply dispatch during ${timing}: ${change} on a later page`, () => windowTest(async f => {
+      const list = "smore_list_linkedin_conversations"
+      const original = f.responses[list]
+      const row = (original({}) as { items: { last_message: object }[] }).items[0]
+      const edited = { ...row.last_message, body: "Only Tuesday is possible." }
+      const pending = [{ kind: "reply", state: "send_unknown", body: "Sent elsewhere", queued_at: "2026-01-08T10:00:00Z" }]
+      const latest = change === "same URN edit" ? { ...row, last_message: edited } : change === "send_unknown" ? { ...row, pending } : row
+      let checked = false
+      const tool = await confirmDispatch(f, "reply", timing, change === "unchanged", () => {
+        f.responses[list] = ({ cursor }) => {
+          if (!cursor) return { items: [], next_cursor: "latest" }
+          checked = cursor === "latest"
+          return { items: [latest] }
+        }
+        if (change === "same URN edit") f.responses.smore_get_linkedin_conversation = () => ({ items: [edited], inbox_complete: true })
+      })
+      assert.ok(checked)
+      if (change === "unchanged") return
+      assert.ok(!f.tree().some(w => w.key === "reply" && !w.disabled))
+      if (change === "send_unknown") {
+        assert.match(f.words(), /uncertain delivery/)
+        f.responses[list] = original
+      }
+      await f.press("refresh")
+      const editor = f.control("reply:input").editor!
+      assert.equal(editor.Text(), change === "send_unknown" ? "Monday works." : "")
+      if (change === "same URN edit") editor.SetText("Tuesday works.")
+      await f.press("reply")
+      await f.press("cancel")
+      assert.deepEqual(f.sent(tool), [])
+    }))
+  }
+}
+
+for (const order of ["first", "last"]) {
+  test(`Reply dispatch rejects duplicate pages before locking with the same URN edited ${order}`, () => windowTest(async f => {
+    const list = "smore_list_linkedin_conversations"
+    const original = f.responses[list]
+    const row = (original({}) as { items: { last_message: object }[] }).items[0]
+    const edited = { ...row, last_message: { ...row.last_message, body: "Only Tuesday is possible." } }
+    await reviewSam(f)
+    f.responses[list] = ({ cursor }) => cursor === "next" ? { items: [order === "first" ? row : edited] } :
+      { items: [order === "first" ? edited : row], next_cursor: "next" }
+    await f.press("confirm")
+    assert.ok(f.sent(list).some(args => args.cursor === "next"))
+    assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+    assert.equal(existsSync(f.path("queue")), false)
+    f.responses[list] = original
+    await f.press("refresh")
+    assert.equal(f.control("reply:input").editor!.Text(), "Monday works.")
+  }))
+}
+
+for (const [status, state, detail] of [
+  ["active", "applied", /sequence is active/],
+  ["paused", "blocked", /paused/],
+  ["unavailable", "checking", /uncertain/],
+  ["off", "blocked", /no sequence/],
+] as const) {
+  test(`Sequence reconnect ignores a late off answer from A until B is checked: ${status}`, () => windowTest(async f => {
+    const apply = await reviewAction(f, "sequence")
+    const lookup = "smore_get_linkedin_account_automation"
+    const { connection_id: account_id, member_urn: sender_urn } = f.sender
+    const off = f.responses[lookup]
+    const offline = () => { throw new Error("Offline") }
+    f.responses[apply] = () => ({ defaults_revision: 8, results: [{ account_id, sender_urn, result: "conflict", revision: 0 }] })
+    f.responses[lookup] = offline
+    await f.press("confirm")
+    const [prior] = f.queue().activations
+    assert.deepEqual([prior.state, prior.conflictRevision, prior.restage], ["checking", 0, undefined])
+    const connection_id = "replacement"
+    const pending = gate()
+    f.responses[lookup] = async args => { await pending.wait; return off(args) }
+    try {
+      await f.press("check")
+      assert.deepEqual(f.sent(lookup), [{ connection_id: account_id }, { connection_id: account_id }])
+      f.responses[lookup] = offline
+      await replaceConnection(f, connection_id, false)
+      await f.press("tab", "Outreach")
+    } finally { pending.release(); await flush() }
+    const preview = () => f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })
+    const stage = () => f.turn("ollie_stage_sequence", { connection_id, defaults_revision: 8 })
+    assert.ok((await preview()).ok)
+    assert.equal((await stage()).error, "revision_conflict")
+    assert.deepEqual(f.queue().activations, [prior])
+    assert.match(f.words(), /Checking activation/)
+    if (status !== "unavailable") f.responses[lookup] = () => ({
+      account_id: connection_id, sender_urn, status, revision: status === "off" ? 0 : 1,
+      defaults_revision: status === "off" ? null : 8, defaults_current_revision: 8, inherits: true, exceptions: null,
+    })
+    const reads = f.sent(lookup).length
+    await f.press("check")
+    assert.deepEqual(f.sent(lookup).slice(reads), [{ connection_id }])
+    const [saved] = f.queue().activations
+    assert.deepEqual([saved.key, saved.request, saved.review], [prior.key, prior.request, prior.review])
+    assert.equal(saved.state, state)
+    assert.match(saved.detail, detail)
+    assert.equal(saved.conflictRevision, status === "unavailable" ? 0 : undefined)
+    assert.equal(saved.restage, status === "off" ? true : undefined)
+    await f.press("filter", "All")
+    assert.ok(f.words().includes(saved.detail))
+    if (status !== "off") assert.equal((await stage()).error, "revision_conflict")
+    await reopenPeer(f)
+    assert.deepEqual(f.queue().activations, [saved])
+    assert.ok((await preview()).ok)
+    const retry = await stage()
+    if (status === "off") {
+      assert.deepEqual(retry.value, { staged: true, defaults_revision: 8 })
+      assert.deepEqual(f.queue().activations.filter(a => a.state === "new").map(a => a.sender), [connection_id])
+      await f.press("sequence:8")
+      await f.press("cancel")
+    } else assert.equal(retry.error, "revision_conflict")
+    assert.deepEqual(f.sent(apply), [prior.request])
+  }))
+}
+
+for (const status of ["active", "paused", "unavailable", "off", "wrong connection", "newer revision"]) {
+  test(`Sequence reconnect rechecks earlier off evidence on the new connection: ${status}`, () => windowTest(async f => {
+    const apply = await reviewAction(f, "sequence")
+    const lookup = "smore_get_linkedin_account_automation"
+    const { connection_id: account_id, member_urn: sender_urn } = f.sender
+    f.responses[apply] = () => ({ defaults_revision: 8, results: [{ account_id, sender_urn, result: "conflict", revision: 0 }] })
+    await f.press("confirm")
+    const [prior] = f.queue().activations
+    assert.equal(prior.restage, true)
+    const connection_id = "replacement"
+    const pending = gate()
+    f.responses[lookup] = async () => {
+      await pending.wait
+      if (status === "unavailable") throw new Error("Offline")
+      const active = status === "active" || status === "paused"
+      return { account_id: status === "wrong connection" ? account_id : connection_id, sender_urn,
+        status: active ? status : "off", revision: active ? 2 : 0, defaults_revision: active ? 8 : null,
+        defaults_current_revision: status === "newer revision" ? 9 : 8, inherits: true, exceptions: null }
+    }
+    const preview = () => f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })
+    const stage = () => f.turn("ollie_stage_sequence", { connection_id, defaults_revision: 8 })
+    try {
+      await replaceConnection(f, connection_id, false)
+      assert.ok((await preview()).ok)
+      assert.equal((await stage()).error, "revision_conflict")
+      assert.deepEqual(f.sent(lookup).at(-1), { connection_id })
+    } finally { pending.release(); await flush() }
+    const [saved] = f.queue().activations
+    assert.deepEqual([saved.key, saved.review, saved.request], [prior.key, prior.review, prior.request])
+    assert.equal(saved.state, status === "active" ? "applied" : ["off", "paused"].includes(status) ? "blocked" : "checking")
+    assert.equal(saved.restage, status === "off" ? true : undefined)
+    await reopenPeer(f)
+    assert.ok((await preview()).ok)
+    assert.equal((await stage()).ok, status === "off")
+    assert.deepEqual(f.sent(apply), [prior.request])
+  }))
+}
+
+for (const [history, state, revision, allowed] of [
+  ["applied", "applied", 8, false],
+  ["saved paused", "blocked", 8, false],
+  ["checking", "checking", 8, false],
+  ["different member", "applied", 8, true],
+  ["temporary refusal", "blocked", 8, true],
+  ["newer card", "applied", 9, true],
+  ["older card", "applied", 7, false],
+] as const) {
+  const orders = ["applied", "saved paused"].includes(history) ? ["A first", "B first", "at lock"] : ["B first"]
+  for (const order of orders) test(`Sequence history on A with a new card on B: ${history}, ${order}`, () => windowTest(async f => {
+    const apply = await reviewAction(f, "sequence")
+    const [card] = f.queue().activations
+    if (history === "checking") f.responses[apply] = () => { throw new Error("Offline") }
+    if (history === "saved paused") f.responses[apply] = () => ({ defaults_revision: 8,
+      results: [{ account_id: f.sender.connection_id, sender_urn: f.sender.member_urn, result: "paused" }] })
+    if (history === "temporary refusal") f.refusals.set(apply, "outside_window")
+    await f.press("confirm")
+    f.refusals.delete(apply)
+    const saved = f.queue()
+    const [prior] = saved.activations
+    assert.equal(prior.state, state)
+    assert.equal(prior.restage, history === "temporary refusal" ? true : undefined)
+    card.sender = card.review.sender.connection_id = "replacement"
+    if (history === "different member") {
+      card.review.sender.member_urn = f.sender.member_urn = f.policy.sender_urn = "urn:li:fsd_profile:other"
+      f.responses.smore_list_linkedin_conversations = () => ({ items: [] })
+    }
+    card.revision = card.review.defaults_revision = f.defaults.revision = revision
+    const request = { defaults_revision: revision, account_ids: [card.sender] }
+    f.responses[apply] = () => ({ defaults_revision: revision,
+      results: [{ account_id: card.sender, sender_urn: card.review.sender.member_urn, result: "activated", revision: 9 }] })
+    saved.activations = order === "A first" ? [prior, card] : [card, prior]
+    assert.ok(validFile(saved, "queue", citedSignal))
+    const save = (queue: Queue) => writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: queue } }))
+    const late = order === "at lock"
+    save(late ? { ...blank(), activations: [card] } : saved)
+    await replaceConnection(f, card.sender, true)
+    await f.press("tab", "Outreach")
+    await f.press("filter", "All")
+    if (!late && history !== "different member") assert.ok(f.words().includes(prior.detail))
+    assert.deepEqual(f.sent(apply), [prior.request])
+    const button = `sequence:${revision}`
+    if (allowed || late || f.tree().some(w => w.key === button && !w.disabled)) await f.press(button)
+    if (late) save(saved)
+    if (allowed || late || f.tree().some(w => w.key === "confirm" && !w.disabled)) await f.press("confirm")
+    assert.deepEqual(f.sent(apply), allowed ? [prior.request, request] : [prior.request])
+    const after = f.queue().activations
+    assert.deepEqual(after.find(a => a.key === prior.key), prior)
+    if (allowed) assert.equal(after.find(a => a.sender === card.sender)?.state, "applied")
+    else assert.deepEqual(after.filter(a => a.key), [prior])
+    if (late) {
+      const { lockActivation } = await import("../gui/core/queue.ts")
+      const latest = f.queue()
+      assert.throws(() => lockActivation(latest, card, "li:second-approval", request), /approval/)
+      assert.deepEqual(latest, saved)
+    }
+  }))
+}
+
+for (const stage of ["before", "renewing", "returning"]) for (const change of ["new inbound", "edited", "same", "send_unknown"]) {
+  test(`Mark done ${stage} with ${change}`, () => windowTest(async f => {
+    const hourly = await hourlyTick(f)
+    await f.press("tab", "Inbox")
+    await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+    const mark = "smore_mark_linkedin_conversation"
+    const list = "smore_list_linkedin_conversations"
+    const row = (f.responses[list]({}) as { items: { last_message: { urn: string; body: string } }[] }).items[0]
+    const unknown = change === "send_unknown"
+    const newer = change === "same" || unknown ? row.last_message : { ...row.last_message,
+      urn: change === "edited" ? row.last_message.urn : "inbound-two", body: "Can we change the time?" }
+    const pending = gate()
+    let held = false
+    const hold = async () => { held = true; await pending.wait }
+    const renewal = stage === "renewing" ? renewOn(f, mark, hold) : undefined
+    const answer = f.responses[mark]
+    if (stage === "returning") f.responses[mark] = async args => { await hold(); return answer(args) }
+    try {
+      if (stage !== "before") await f.press("mark:done")
+      assert.equal(held, stage !== "before")
+      const delivery = [{ kind: "reply", body: "Elsewhere", state: "send_unknown", queued_at: "2026-01-08T10:00:00Z" }]
+      f.responses[list] = () => ({ items: [{ ...row, last_message: newer, ...(unknown && { pending: delivery }) }] })
+      await hourly()
+      assert.equal(f.badges.at(-1), 1)
+      if (stage === "before") await f.press("mark:done")
+    } finally { pending.release(); await flush() }
+    const same = change === "same"
+    assert.equal(f.sent(mark).length, Number(same || stage === "returning"))
+    if (renewal) assert.equal(renewal.attempts.length, same ? 2 : 1)
+    assert.equal(f.badges.at(-1), same ? 0 : 1)
+    if (unknown) {
+      assert.match(f.words(), /uncertain delivery/)
+      assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+    }
+    await f.press("back")
+    if (same) await f.press("inboxFilter", "Done")
+    assert.ok(f.words().includes(newer.body))
+    assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+  }))
+}
+
+for (const change of ["same", "edited", "attachment", "sender", "time"]) {
+  test(`Thread overlap with ${change} on the second page`, () => windowTest(async f => {
+    const tool = "smore_get_linkedin_conversation"
+    const original = (f.responses[tool]({}) as { items: object[] }).items[0]
+    const differences = { same: {}, edited: { body: "Edited question." }, attachment: { has_attachment: true },
+      sender: { sender_urn: "another" }, time: { sent_at: "2026-01-03T10:00:00Z" } }
+    const second = { ...original, ...differences[change as keyof typeof differences] }
+    f.responses[tool] = ({ cursor }) => cursor ? { items: [second] } : { items: [original], next_cursor: "more" }
+    await f.press("tab", "Inbox")
+    await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+    assert.equal(f.sent(tool).length, 2)
+    assert.equal(f.tree().some(w => w.key === "reply:input"), change === "same")
+    assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+  }))
+}
+
+function previewRecovery(f: Desktop) {
+  const preview = "smore_preview_linkedin_template"
+  const person = { name: "after_accept", person_id: f.person_id }
+  const other = { ...person, person_id: "00000000-1111-2222-3333-555555555555" }
+  const stage = "ollie_stage_sequence"
+  const args = { connection_id: f.sender.connection_id, defaults_revision: f.defaults.revision }
+  return { preview, person, other, stage, args }
+}
+
+for (const held of ["saved preview", "step preview", "queue"]) for (const newer of ["refusal", "another person"]) {
+  test(`Preview recovery late ${held} after ${newer}`, () => windowTest(async f => {
+    const { preview, person, other, stage, args } = previewRecovery(f)
+    const receipt = held === "queue" ? await olderReceipt(f) : undefined
+    const pause = gate()
+    const original = f.responses[preview]
+    if (held !== "saved preview") assert.ok((await f.turn(preview, person)).ok)
+    let waiting = false
+    f.responses[preview] = async input => {
+      if (!receipt && input.person_id === person.person_id) { waiting = true; await pause.wait }
+      return original(input)
+    }
+    let id = ""
+    try {
+      receipt?.polling.release()
+      await flush()
+      id = held === "saved preview" ? f.start(preview, person) : f.start(stage, args)
+      await flush()
+      assert.ok(receipt ? receipt.held() && f.sent(preview).length === 1 + f.defaults.steps.length : waiting)
+      assert.equal(f.peer().take(id), null)
+      if (newer === "refusal") f.refusals.set(preview, "not_found")
+      const latest = await f.turn(preview, other)
+      f.refusals.delete(preview)
+      if (newer === "refusal") assert.equal(latest.error, "not_found")
+      else assert.equal(latest.value.person_id, other.person_id)
+    } finally { pause.release(); receipt?.saving.release(); await flush() }
+    const late = JSON.parse(f.peer().take(id)!)
+    if (held === "saved preview") assert.equal(late.value.person_id, person.person_id)
+    else assert.equal(late.error, "revision_conflict")
+    assert.deepEqual(existsSync(f.path("queue")) ? f.queue().activations : [], [])
+    const result = await f.turn(stage, args)
+    if (newer === "refusal") assert.equal(result.error, "revision_conflict")
+    else {
+      assert.ok(result.ok)
+      assert.deepEqual(f.queue().activations.map(a => a.review.person_id), [other.person_id])
+    }
+    assert.deepEqual(f.dispatched, [])
+  }))
+}
+
+test("Preview recovery concurrent stages keep the newer rendering for the same person", () => windowTest(async f => {
+  const { preview, person, stage, args } = previewRecovery(f)
+  assert.ok((await f.turn(preview, person)).ok)
+  const original = f.responses[preview]
+  const pause = gate()
+  let held = false
+  f.responses[preview] = async input => {
+    const result = original(input) as object
+    if (input.name !== person.name) return result
+    if (held) return { ...result, text: "Hello Samantha" }
+    held = true
+    await pause.wait
+    return result
+  }
+  const late = f.start(stage, args)
+  try {
+    await flush()
+    assert.ok(held)
+    assert.ok((await f.turn(stage, args)).ok)
+  } finally { pause.release(); await flush() }
+  assert.equal(JSON.parse(f.peer().take(late)!).error, "revision_conflict")
+  assert.deepEqual(f.queue().activations.map(a => a.review.previews.after_accept), ["Hello Samantha"])
+  assert.deepEqual(f.dispatched, [])
+}))
+
+for (const change of ["corrected name", "different person"]) {
+  test(`Preview recovery ${change} replaces only a new card and invalidates its open confirmation`, () => windowTest(async f => {
+    const apply = await reviewAction(f, "sequence")
+    const { preview, person, other, stage, args } = previewRecovery(f)
+    const before = f.queue()
+    const next = change === "corrected name" ? person : other
+    const original = f.responses[preview]
+    if (next === person) f.responses[preview] = input => {
+      const answer = original(input) as { text: string }
+      return { ...answer, text: answer.text.replace("Sam", "Samantha") }
+    }
+    assert.equal((await f.turn(stage, args)).error, "revision_conflict")
+    assert.ok((await f.turn(preview, next)).ok)
+    f.defaults.after_accept_delay_seconds++
+    assert.equal((await f.turn(stage, args)).error, "revision_conflict")
+    assert.deepEqual(f.queue(), before)
+    f.defaults.after_accept_delay_seconds--
+    assert.ok((await f.turn(stage, args)).ok)
+    const saved = f.queue()
+    const [card] = saved.activations
+    assert.equal(saved.activations.length, 1)
+    assert.equal(card.state, "new")
+    assert.equal(card.review.person_id, next.person_id)
+    assert.equal(card.review.previews.after_accept, next === person ? "Hello Samantha" : "Hello Sam")
+    assert.ok((await f.turn(preview, next)).ok)
+    assert.equal((await f.turn(stage, args)).error, "revision_conflict")
+    await f.press("confirm")
+    assert.deepEqual(f.sent(apply), [])
+    assert.deepEqual(f.queue(), saved)
+    await f.press("sequence:8")
+    assert.ok(f.words().includes(`Preview: ${card.review.previews.after_accept}`))
+    const pause = gate()
+    const activate = f.responses[apply]
+    f.responses[apply] = async input => { await pause.wait; return activate(input) }
+    try {
+      await f.press("confirm")
+      const checking = f.queue()
+      assert.equal(checking.activations[0].state, "checking")
+      assert.ok((await f.turn(preview, next === person ? other : person)).ok)
+      assert.equal((await f.turn(stage, args)).error, "revision_conflict")
+      assert.deepEqual(f.queue(), checking)
+    } finally { pause.release(); await flush() }
+    const applied = f.queue()
+    assert.equal(applied.activations[0].state, "applied")
+    assert.equal((await f.turn(stage, args)).error, "revision_conflict")
+    assert.deepEqual(f.queue(), applied)
+    assert.equal(f.sent(apply).length, 1)
+  }))
+}
+
+for (const code of ["daily_limit", "outside_window"]) {
+  test(`Restage lead after ${code} on the same member’s new connection requires fresh People and approval`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "enrollment")
+    f.refusals.set(tool, code)
+    await f.press("confirm")
+    f.refusals.delete(tool)
+    const saved = f.queue()
+    const [prior] = saved.cards
+    assert.equal(prior.state, "blocked")
+    if (code === "outside_window") {
+      delete prior.restage
+      writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: saved } }))
+    }
+    await replaceConnection(f, "replacement", code === "outside_window")
+    const campaign = f.responses.smore_list_linkedin_account_campaigns({}) as { items: object[] }
+    f.responses.smore_list_linkedin_account_campaigns = () => ({ items: [{ ...campaign.items[0], connection_id: f.sender.connection_id }] })
+    const people = f.responses.smore_list_linkedin_people
+    f.responses.smore_list_linkedin_people = input => input.cursor ?
+      { items: [{ linkedin_url: prior.profile_url, state: "invite_sent" }] } : people(input)
+    assert.deepEqual((await stageSam(f)).value, { staged: 0, skipped: 1 })
+    assert.deepEqual(f.queue(), saved)
+    f.responses.smore_list_linkedin_people = people
+    assert.deepEqual((await stageSam(f)).value, { staged: 1, skipped: 0 })
+    assert.equal((await stageSam(f)).value.staged, 0)
+    const next = f.queue().cards[1]
+    assert.deepEqual([next.connection_id, next.state, next.key], ["replacement", "new", undefined])
+    assert.notEqual(next.row_id, prior.row_id)
+    assert.deepEqual(f.queue().enrollments, saved.enrollments)
+    await f.press("tab", "Outreach")
+    await f.press("batch")
+    await f.press("cancel")
+    assert.equal(f.sent(tool).length, 1)
+    await f.press("batch")
+    await f.press("confirm")
+    const [, sent] = f.sent(tool)
+    assert.equal(f.sent(tool).length, 2)
+    assert.equal(sent.connection_id, "replacement")
+    assert.notEqual(sent.idempotency_key, prior.key)
+    assert.deepEqual(sent.rows.map((row: { row_id: string }) => row.row_id), [next.row_id])
+    assert.deepEqual(f.queue().cards[0], prior)
+    assert.deepEqual(f.queue().enrollments[0], saved.enrollments[0])
+  }))
+}
+
+for (const reason of ["other member", "missing member", "missing connection", "checking", "unknown", "permanent", "conflicting row"]) {
+  test(`Restage lead preserves ${reason} after reconnect`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "enrollment")
+    if (reason !== "checking") f.refusals.set(tool, "daily_limit")
+    await f.press("confirm")
+    await replaceConnection(f, "replacement", false)
+    const saved = f.queue()
+    const [prior] = saved.cards
+    const [entry] = saved.enrollments
+    if (reason === "other member") entry.sender_urn = "urn:li:fsd_profile:other"
+    if (reason === "missing member") Reflect.deleteProperty(entry, "sender_urn")
+    if (reason === "missing connection") delete entry.request.connection_id
+    if (reason === "unknown") prior.detail = "Unverified refusal."
+    if (reason === "permanent") prior.detail = "A different message is already approved for this person."
+    if (reason === "conflicting row") {
+      const copy = { ...prior, row_id: "other", profile_url: prior.profile_url + "/" }
+      delete copy.key
+      delete copy.restage
+      saved.cards.push({ ...copy, state: "skipped" })
+    }
+    writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: saved } }))
+    await reopenPeer(f)
+    const result = await stageSam(f)
+    if (reason.startsWith("missing")) assert.equal(result.error, "connection_required")
+    else assert.deepEqual(result.value, { staged: 0, skipped: 1 })
+    assert.deepEqual(f.queue(), saved)
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
+async function rotateProfile(f: Desktop) {
+  const peer = f.peer()
+  f.changeAccount(null)
+  await flush()
+  assert.equal(peer.request("stale"), false)
+  const profile = "verified-again"
+  const secrets = f.ctx.GetService("Secrets")
+  const read = secrets.GetAsync
+  Object.assign(secrets, { async GetAsync(key: string) {
+    const raw = await read(key)
+    if (!raw) return null
+    return JSON.stringify({ ...JSON.parse(raw), camp: JSON.stringify([profile, f.workspaceId]) })
+  } })
+  f.changeAccount({ workspaceId: f.workspaceId, profile })
+  await flush()
+  assert.equal(f.peer().profile, profile)
+  assert.ok((await f.turn()).ok)
+}
+
+for (const kind of ["checking", "queued", "submitted", "sent", "blocked", "different anchor", "different member",
+  "different conversation", "different workspace", "different folder", "different session", "new connection", "cold start",
+  "member present", "matching member after reconnect"]) {
+  const held = ["checking", "queued", "submitted", "sent", "new connection", "cold start", "member present", "matching member after reconnect"].includes(kind)
+  const slot = (f: Desktop) => {
+    const identity = JSON.parse(f.session)
+    const index = ["different workspace", "different folder", "different session"].indexOf(kind)
+    if (index >= 0) identity[index] += "-other"
+    return JSON.stringify([...identity, kind === "cold start" ? "earlier-profile" : f.profile])
+  }
+  test(`Rotated profile safeguards a private reply: ${kind}`, () => windowTest(async f => {
+    const tool = "smore_submit_linkedin_message"
+    const conversation = "urn:li:conversation:sam"
+    const args = { connection_id: f.sender.connection_id, conversation_urn: kind === "different conversation" ? "another" : conversation,
+      expected_inbound_urn: kind === "different anchor" ? "previous" : "incoming", body: "Private historical text" }
+    const state = kind === "different anchor" ? "sent" : ["checking", "blocked", "submitted", "sent"].includes(kind) ? kind : "queued"
+    const prior = { ...blank(), replies: [{ key: "stored", args, receipt: { state, detail: "Private detail",
+      ...(state !== "checking" && { receiptId: "private-reply", runId: "private-run" }) },
+      ...(kind === "different member" && { sender_urn: "urn:li:fsd_profile:elsewhere" }),
+      ...(["member present", "matching member after reconnect"].includes(kind) && { sender_urn: f.sender.member_urn }) }] }
+    const path = f.path("queue")
+    writeFileSync(path, JSON.stringify({ version: 1, sessions: { [slot(f)]: prior } }))
+    if (kind === "cold start") await reopenPeer(f)
+    else await rotateProfile(f)
+    if (kind === "new connection" || kind === "matching member after reconnect") await replaceConnection(f, "replacement", false)
+    for (let i = 0; i < 2; i++) {
+      if (i) await reopenPeer(f)
+      await f.press("tab", "Inbox")
+      await f.press(JSON.stringify([f.sender.member_urn, conversation, ""]))
+      assert.doesNotMatch(f.words(), /Private|private-reply|private-run/)
+      const editor = f.tree().find(w => w.key === "reply:input")?.editor
+      if (editor) {
+        editor.SetText("New text")
+        await f.press("reply")
+        await f.press(held ? "confirm" : "cancel")
+      }
+      assert.deepEqual(f.sent(tool), [])
+      assert.equal(!!editor, !held)
+      assert.equal(f.tree().some(w => w.key === "dictate"), !held)
+      if (held) assert.match(f.words(), /Check delivery in S’more/)
+      assert.equal((await stageSam(f)).value.staged, i === 0 ? 1 : 0)
+      const file = JSON.parse(read(path)).sessions
+      assert.deepEqual(file[slot(f)], prior)
+      assert.deepEqual(file[f.session].replies, [])
+      assert.deepEqual(f.sent("smore_get_linkedin_reply"), [])
+    }
+  }, false, f => [slot(f), f.session]))
+}
+
+for (const outcome of ["checking", "applied", "saved paused", "different member"]) {
+  test(`Rotated profile safeguards a private sequence: ${outcome}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "sequence")
+    const [card] = f.queue().activations
+    if (outcome !== "applied") f.responses[tool] = () => { throw new Error("Missing acknowledgement") }
+    await f.press("confirm")
+    const prior = f.queue()
+    const [approval] = prior.activations
+    if (outcome === "saved paused") approval.state = "blocked"
+    if (outcome === "different member") approval.review.sender.member_urn = "other"
+    approval.review.previews.after_accept = "Private preview"
+    approval.detail = "Private result"
+    const sessions = { [oldSession(f)]: prior, [f.session]: { ...blank(), activations: [card] } }
+    writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions }))
+    await rotateProfile(f)
+    const lookup = "smore_get_linkedin_account_automation"
+    const count = f.sent(lookup).length
+    for (let i = 0; i < 2; i++) {
+      if (i) await reopenPeer(f)
+      await f.press("filter", "All")
+      assert.doesNotMatch(f.words(), /Private/)
+      if (f.tree().some(w => w.key === "sequence:8" && !w.disabled)) {
+        await f.press("sequence:8")
+        await f.press(outcome === "different member" ? "cancel" : "confirm")
+      }
+      assert.equal(f.sent(tool).length, 1)
+      assert.equal(f.tree().some(w => w.key === "sequence:8"), outcome === "different member")
+      assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
+      f.defaults.revision = outcome === "checking" ? 9 : 8
+      const stage = await f.turn("ollie_stage_sequence", { connection_id: f.sender.connection_id, defaults_revision: f.defaults.revision })
+      assert.equal(stage.error, "revision_conflict")
+      assert.equal((await stageSam(f)).value.staged, i === 0 ? 1 : 0)
+      assert.deepEqual(JSON.parse(read(f.path("queue"))).sessions[oldSession(f)], prior)
+      assert.equal(f.sent(lookup).length, count)
+    }
+  }, false, f => [oldSession(f), f.session]))
+}
+
+import { Grant } from "../gui/core/grant.ts"
+
+async function grantWindows(signals = false) {
+  const f = desktop("grant-windows", false)
+  const key = `smore.oauth.${blueprint.id}`
+  const original = f.ctx.GetService("Secrets").GetAsync
+  let saved = await original(key)
+  const events: string[] = []
+  const pauses = new Map<string, ReturnType<typeof gate>>()
+  function hold(name: string) {
+    const pause = gate()
+    pauses.set(name, pause)
+    return pause.release
+  }
+  async function step(name: string) {
+    events.push(name)
+    await pauses.get(name)?.wait
+  }
+  const options = { stale: false, locked: false }
+  const secrets: SecretsService = {
+    Available: () => !options.locked,
+    async GetAsync(name) {
+      const snapshot = options.stale ? await original(name) : name === key ? saved : null
+      await step("read")
+      return snapshot
+    },
+    async SetAsync(name, value) {
+      if (name !== key) return false
+      await step("saving")
+      saved = value
+      events.push("saved")
+      return true
+    },
+    async DeleteAsync(name) {
+      await step("deleting")
+      if (name !== key || !saved) return false
+      saved = null
+      events.push("deleted")
+      return true
+    },
+  }
+  const request = { jsonrpc: "2.0", id: 17, method: "tools/call",
+    params: { name: "smore_submit_linkedin_message", arguments: { idempotency_key: "approval-17" } } } as const
+  const operation = { request, key: request.params.arguments.idempotency_key }
+  const attempts: { request: unknown; key?: string }[] = []
+  const response = (status: number, json?: object): HttpResponse =>
+    ({ ok: status === 200, status, json, headers: {}, text: json ? JSON.stringify(json) : "" })
+  const http: HttpService = { async FetchAsync(req: HttpRequest) {
+    if (req.url.endsWith("/oauth/register")) return response(200, { client_id: "new-consent" })
+    if (req.url.endsWith("/.well-known/oauth-authorization-server")) {
+      events.push("unavailable")
+      return response(503)
+    }
+    if (req.url.endsWith("/oauth/token")) {
+      const renewing = req.body?.includes("grant_type=refresh_token")
+      const suffix = renewing ? "-renewed" : "-approved"
+      await step(renewing ? "renewing" : "authorizing")
+      return response(200, { resource: f.resource, token_type: "Bearer", scope: blueprint.scopes.join(" "),
+        access_token: f.access + suffix, refresh_token: f.refresh + suffix })
+    }
+    if (req.url !== f.resource) throw new Error("Unexpected request")
+    attempts.push({ request: structuredClone(req.json), key: req.headers?.["Idempotency-Key"] })
+    if (attempts.length === 1) return response(401)
+    await step("receipt")
+    return response(200, { id: req.json.id, jsonrpc: "2.0", result: { reply_id: "approved" } })
+  } }
+  const memory = f.ctx.GetService("Store")
+  const listeners = new Map<string, Set<() => void>>()
+  const state = "s".repeat(43)
+  let redraws = 0
+  const open = () => Grant(blueprint, { ...secrets }, { ...http }, () => ({
+    ready: Promise.resolve({ state, port: 41234, challenge: "c".repeat(43), verifier: "v".repeat(43) }), stop() {},
+  }),
+    url => f.links.push(url), () => { redraws++ }, () => ({ profile: f.profile, workspaceId: f.workspaceId }), undefined, {
+      Memory<T>(name: string, initial: T) {
+        const cell = memory.Memory(name, initial)
+        const callbacks = listeners.get(name) ?? new Set<() => void>()
+        listeners.set(name, callbacks)
+        if (signals) Object.assign(cell, { Changed: {
+          Connect(fn: () => void) { callbacks.add(fn); return { Disconnect: () => callbacks.delete(fn) } },
+          Wait() {
+            return new Promise<T>(resolve => {
+              const resume = () => { callbacks.delete(resume); resolve(cell.Get()) }
+              callbacks.add(resume)
+            })
+          },
+        } })
+        return { ...cell, Get: () => structuredClone(cell.Get()), Set(value: T) {
+          const text = JSON.stringify([name, value])
+          assert.ok(!text.includes(f.access) && !text.includes(f.refresh))
+          cell.Set(structuredClone(value))
+          for (const fn of [...callbacks]) fn()
+        } }
+      },
+    })
+  const a = open(), b = open(), other = open()
+  for (const auth of [a, b, other]) {
+    await auth.restore()
+    assert.equal(auth.phase, "ready")
+  }
+  events.length = 0
+  redraws = 0
+  const callback = `http://127.0.0.1:41234/callback?state=${state}&code=${"a".repeat(43)}`
+  async function signIn() {
+    await a.start()
+    await a.accept(callback)
+    await a.choose(f.workspaceId, async () => {})
+    assert.equal(a.phase, "ready")
+  }
+  const post = (auth: typeof a, receipt?: true) => auth.post(request, operation.key, undefined,
+    async retry => { if (retry) await step("retry") }, {
+      receipt, start() { events.push("dispatch") }, unauthorized() { events.push("unauthorized") },
+    })
+  async function signedOut(...more: typeof a[]) {
+    const count = attempts.length
+    assert.ok(saved === null)
+    assert.deepEqual(f.links, ["https://app.makesmores.com/app/settings/connections"])
+    const fresh = open()
+    await fresh.restore()
+    for (const auth of [a, b, other, fresh, ...more]) {
+      assert.equal((await post(auth)).status, 401)
+      assert.equal(auth.phase, "signed_out")
+      assert.equal(auth.workspace, "")
+      assert.deepEqual(auth.scopes, [])
+    }
+    assert.equal(attempts.length, count)
+  }
+  return { a, b, other, open, post, operation, attempts, events, options, hold, signedOut, signIn, callback, redraws: () => redraws }
+}
+
+for (const first of ["deletion", "renewal"]) {
+  test(`Window sign-out during renewal: ${first} finishes first`, async () => {
+    const f = await grantWindows()
+    const renew = f.hold("renewing"), remove = f.hold("deleting")
+    const pending = f.post(f.b)
+    await flush()
+    assert.deepEqual(f.events, ["dispatch", "unauthorized", "renewing"])
+    const leaving = f.a.signOut()
+    try {
+      await flush()
+      assert.equal(f.events.at(-1), "deleting")
+      if (first === "deletion") {
+        remove()
+        await leaving
+        assert.equal(f.events.at(-1), "unavailable")
+      } else {
+        renew()
+        assert.equal((await pending).status, 401)
+        assert.equal(f.events.at(-1), "deleting")
+      }
+    } finally { renew(); remove() }
+    await leaving
+    assert.equal((await pending).status, 401)
+    assert.match(f.a.message, /revoke/)
+    assert.deepEqual(f.events, ["dispatch", "unauthorized", "renewing", "deleting", "deleted", "unavailable"])
+    assert.deepEqual(f.attempts, [f.operation])
+    await f.signedOut()
+  })
+}
+
+for (const signals of [false, true]) {
+  test(`Window sign-out during SetAsync ${signals ? "with" : "without"} store notifications`, async () => {
+    const f = await grantWindows(signals)
+    const release = f.hold("saving")
+    const pending = f.post(f.b)
+    await flush()
+    assert.equal(f.events.at(-1), "saving")
+    const revision = f.other.revision
+    const leaving = f.a.signOut()
+    try {
+      await flush()
+      assert.equal(f.events.at(-1), "saving")
+      if (signals) assert.equal(f.redraws(), 3)
+      assert.equal((await f.post(f.other)).status, 401)
+      assert.notEqual(f.other.revision, revision)
+      const fresh = f.open()
+      await fresh.restore()
+      assert.equal(fresh.phase, "signed_out")
+    } finally { release() }
+    await leaving
+    assert.equal((await pending).status, 401)
+    assert.deepEqual(f.events, ["dispatch", "unauthorized", "renewing", "saving", "saved", "deleting", "deleted", "unavailable"])
+    assert.deepEqual(f.attempts, [f.operation])
+    await f.signedOut()
+  })
+}
+
+test("Window sign-out rejects a stale read and stays in effect through a failed deletion", async () => {
+  const f = await grantWindows()
+  const slow = f.open()
+  const release = f.hold("read")
+  const restoring = slow.restore()
+  await flush()
+  assert.deepEqual(f.events, ["read"])
+  f.options.locked = true
+  try { await f.a.signOut() } finally { release() }
+  await restoring
+  assert.equal(f.a.removalFailed, true)
+  assert.match(f.a.message, /revoke/)
+  f.options.locked = false
+  assert.equal(slow.phase, "signed_out")
+  const locked = f.open()
+  await locked.restore()
+  assert.equal(locked.phase, "signed_out")
+  assert.equal((await f.post(f.other)).status, 401)
+  await f.a.signOut()
+  assert.equal(f.a.removalFailed, false)
+  f.options.stale = true
+  assert.deepEqual(f.attempts, [])
+  await f.signedOut(slow, locked)
+})
+
+test("Window sign-out keeps a late renewal and stale keychain data out of a new sign-in", async () => {
+  const f = await grantWindows()
+  const release = f.hold("renewing")
+  const pending = f.post(f.b)
+  try {
+    await flush()
+    assert.equal(f.events.at(-1), "renewing")
+    await f.a.signOut()
+    await f.signIn()
+  } finally { release() }
+  assert.equal((await pending).status, 401)
+  assert.deepEqual(f.attempts, [f.operation])
+  assert.equal(f.events.filter(name => name === "saved").length, 2)
+  const fresh = f.open()
+  f.options.stale = true
+  await fresh.restore()
+  assert.equal(fresh.phase, "signed_out")
+  f.options.stale = false
+  await fresh.restore()
+  assert.equal(fresh.phase, "ready")
+  assert.equal(f.a.phase, "ready")
+})
+
+for (const stage of ["retry", "receipt", "complete"]) {
+  test(`Window sign-out after renewal: ${stage}`, async () => {
+    const f = await grantWindows()
+    const release = f.hold(stage)
+    const pending = f.post(f.b, true)
+    try {
+      if (stage === "complete") assert.equal((await pending).status, 200)
+      else {
+        await flush()
+        assert.equal(f.events.at(-1), stage)
+      }
+      await f.a.signOut()
+    } finally { release() }
+    const result = await pending
+    if (stage === "retry") {
+      assert.equal(result.status, 401)
+      assert.deepEqual(f.attempts, [f.operation])
+    } else {
+      assert.equal(result.status, 200)
+      assert.deepEqual(result.json, { id: 17, jsonrpc: "2.0", result: { reply_id: "approved" } })
+      assert.deepEqual(f.attempts, [f.operation, f.operation])
+    }
+    assert.equal(f.events.filter(name => name === "dispatch").length, f.attempts.length)
+    assert.deepEqual(f.events.slice(-3), ["deleting", "deleted", "unavailable"])
+    await f.signedOut()
+  })
+}
+
+for (const stage of ["callback", "authorizing", "saving"]) {
+  test(`Window sign-out invalidates an older sign-in during ${stage}`, async () => {
+    const f = await grantWindows(true)
+    const pending = f.open()
+    await pending.start()
+    assert.equal(pending.waiting, true)
+    const release = f.hold(stage)
+    const start = stage === "callback" ? undefined : pending.accept(f.callback)
+    await flush()
+    if (start) assert.equal(f.events.at(-1), stage)
+    const logout = f.a.signOut()
+    try {
+      await flush()
+      assert.equal(pending.waiting, false)
+      assert.equal(pending.phase, "signed_out")
+    } finally { release() }
+    await Promise.all([start, logout])
+    await pending.accept(f.callback)
+    assert.equal(f.events.filter(name => name === "authorizing").length, Number(!!start))
+    assert.equal(f.events.filter(name => name === "saved").length, Number(stage === "saving"))
+    assert.equal(f.events.at(-1), "unavailable")
+    assert.equal((await f.post(pending)).status, 401)
+    const fresh = f.open()
+    await fresh.restore()
+    assert.equal(fresh.phase, "signed_out")
+    assert.deepEqual(f.attempts, [])
+  })
+}
+
+for (const action of ["reply", "enrollment", "sequence"]) for (const timing of ["confirmation", "renewal"]) {
+  test(`Window sign-out cancels a second panel’s ${action} during ${timing}`, () => windowTest(async f => {
+    const other = desktop(JSON.parse(f.session)[1], false)
+    const setup = await loadPanel()
+    Object.assign(other.ctx.GetService("Store"), { Memory: f.ctx.GetService("Store").Memory })
+    Object.assign(other.ctx.GetService("Secrets"), f.ctx.GetService("Secrets"))
+    setup(other.ctx)
+    const slow = gate()
+    try {
+      await flush()
+      other.route(false)
+      await flush()
+      await other.press("tab", "Settings")
+      const tool = await reviewAction(f, action)
+      const peer = f.peer(), confirm = f.control("confirm")
+      const prior = existsSync(f.path("queue")) ? f.queue() : blank()
+      const auth = timing === "renewal" ? renewOn(f, tool, () => slow.wait) : undefined
+      if (auth) {
+        await f.press("confirm")
+        assert.equal(auth.attempts.length, 1)
+        assert.equal(auth.renewals(), 1)
+      }
+      await other.press("signOut")
+      assert.equal(f.removed(), true)
+      assert.equal(peer.request("expired"), false)
+      confirm.onPress!()
+      slow.release()
+      await flush()
+      assert.ok(f.withdrawn())
+      assert.equal(f.badges.at(-1), 0)
+      assert.match(f.words(), /Sign in to S’more/)
+      assert.doesNotMatch(f.words(), /Monday works|Hello Sam|Sam Lee/)
+      assert.deepEqual(f.sent(tool), [])
+      assert.deepEqual(existsSync(f.path("queue")) ? f.queue() : blank(), prior)
+      if (auth) assert.equal(auth.attempts.length, 1)
+    } finally { slow.release(); await flush(); other.dispose() }
+  }))
+}
+
+import { Folder } from "../gui/core/ledger.ts"
+import { LocalQueues, QueueStore, lockActivation, lockReply, lockRows, releaseUnsent, settleRows,
+  type Edit, type Files } from "../gui/core/queue.ts"
+
+const deferredArgs = { connection_id: "selected", conversation_urn: "thread-a", expected_inbound_urn: "inbound-a", body: "First reply." }
+const deferredReceipt = { state: "queued" as const, receiptId: "receipt-a", runId: "run-a" }
+const deferredRefusal = { state: "blocked" as const, detail: "Check your credits." }
+
+function deferredReply() {
+  const q = blank()
+  lockReply(q, "a", deferredArgs, "member")
+  return q
+}
+
+function secondConversation(q: Queue) {
+  lockReply(q, "b", { ...deferredArgs, conversation_urn: "thread-b", expected_inbound_urn: "inbound-b", body: "Second reply." }, "member")
+}
+
+function deferredWindows(initial: Queue) {
+  const directory = "/deferred"
+  const f = desktop(directory, false)
+  const owner = f.session
+  const sibling = JSON.stringify([f.workspaceId, directory, "other"])
+  const path = ".opencode/smore-linkedin-queue.json"
+  const lock = (name: string): StoreValue<boolean> => f.ctx.GetService("Store").Memory(JSON.stringify([directory, name]), false)
+  const foreign: Queue = JSON.parse(JSON.stringify(initial))
+  lockReply(foreign, "private", { ...deferredArgs, conversation_urn: "private", body: "Only in the other session." }, "member")
+  let text = JSON.stringify({ version: 1, sessions: { [owner]: initial, [sibling]: foreign } })
+  const saved = (): Record<string, Queue> => JSON.parse(text).sessions
+  const io = { writes: 0, merges: 0, lose: false, intervene: undefined as (() => Promise<void>) | undefined }
+  const local = LocalQueues()
+  async function open(session = owner, windows = local, current = () => true) {
+    const disk = {
+      async StatAsync(name: string) {
+        assert.equal(name, path)
+        return { exists: true, isDir: false, size: text.length, modified: 0 }
+      },
+      async ReadFileAsync() { return { text } },
+      async WriteFileAsync(name: string, value: string | Uint8Array) {
+        assert.equal(name, path)
+        assert.equal(lock(path).Get(), true)
+        text = String(value)
+        io.writes++
+        if (io.lose) { io.lose = false; throw new Error("Missing acknowledgement") }
+        return { ok: true }
+      },
+    }
+    const file = Folder<Files>(disk, blueprint.id, session, current, (v, k) => validFile(v, k, citedSignal), lock)
+    async function write(q: Queue, verify?: () => void, merge?: (latest: Queue) => Queue) {
+      if (merge && io.intervene) {
+        const intervene = io.intervene
+        io.intervene = undefined
+        await intervene()
+      }
+      return file.write("queue", q, verify, merge && (latest => {
+        assert.equal(lock(path).Get(), true)
+        io.merges++
+        return merge(latest)
+      }))
+    }
+    const connection = windows(session, current, () => file.read("queue", blank()), write)
+    const store = QueueStore(connection.save, current, () => {}, connection.finishSettlement)
+    store.start(await connection.load())
+    return store
+  }
+  async function defer(...edits: Edit[]) {
+    let active = true
+    const store = await open(owner, local, () => active)
+    const response = gate()
+    const pending = edits.map(edit => assert.rejects(store.reserve(async settle => {
+      await response.wait
+      await settle(edit)
+    }), /Reload this workspace/))
+    active = false
+    response.release()
+    await Promise.all(pending)
+    assert.equal(io.writes, 0)
+  }
+  async function compete(edit: Edit = secondConversation) {
+    const other = await open(owner, LocalQueues())
+    await other.update(edit)
+  }
+  return { owner, sibling, foreign, saved, open, defer, compete, io, busy: lock(path) }
+}
+
+for (const outcome of ["accepted", "refused", "unsent", "uncertain", "delivered"]) {
+  test(`Deferred settlement keeps the second conversation and isolates the original session: ${outcome}`, async () => {
+    const initial = deferredReply()
+    if (outcome === "delivered") initial.replies[0].receipt = { ...deferredReceipt, state: "submitted" }
+    const f = deferredWindows(initial)
+    const receipt = outcome === "refused" ? deferredRefusal : outcome === "delivered" ? { ...deferredReceipt, state: "sent" as const } :
+      outcome === "uncertain" ? { state: "checking" as const, receiptId: "receipt-a", detail: "Check delivery." } : deferredReceipt
+    await f.defer(q => {
+      if (outcome === "unsent") releaseUnsent(q, "a")
+      else q.replies[0].receipt = receipt
+    })
+    await f.compete()
+    const second = f.saved()[f.owner].replies[0]
+    assert.equal(second.key, "b")
+    assert.deepEqual((await f.open(f.sibling)).value, f.foreign)
+    assert.equal(f.io.writes, 1)
+    const store = await f.open()
+    const expected = { ...blank(), replies: [second, ...(outcome === "unsent" ? [] : [{ ...initial.replies[0], receipt }])] }
+    assert.deepEqual(store.value, expected)
+    assert.deepEqual(f.saved(), { [f.owner]: expected, [f.sibling]: f.foreign })
+    assert.deepEqual((await f.open()).value, expected)
+    assert.equal(f.io.merges, 1)
+    assert.equal(f.io.writes, 2)
+    await assert.rejects(store.update(secondConversation), /approval/)
+    const again = () => store.update(q => lockReply(q, "again", deferredArgs, "member"))
+    if (outcome === "unsent" || outcome === "refused") {
+      await again()
+      assert.deepEqual(f.saved()[f.owner].replies.slice(1), expected.replies)
+    } else await assert.rejects(again(), /approval/)
+  })
+}
+
+for (const change of ["body", "sender", "connection", "conversation", "anchor", "consent", "key", "removed",
+    "checking", "queued", "submitted", "sent", "blocked"] as const) {
+  test(`Deferred settlement leaves a replacement or newer decision intact: ${change}`, async () => {
+    const f = deferredWindows(deferredReply())
+    await f.defer(q => { q.replies[0].receipt = deferredReceipt })
+    await f.compete(q => {
+      const row = q.replies[0]
+      switch (change) {
+        case "body": row.args = { ...deferredArgs, body: "Edited reply." }; break
+        case "sender": row.sender_urn = "another-member"; break
+        case "connection": row.args = { ...deferredArgs, connection_id: "another" }; break
+        case "conversation": row.args = { ...deferredArgs, conversation_urn: "changed" }; break
+        case "anchor": row.args = { ...deferredArgs, expected_inbound_urn: "later" }; break
+        case "consent": row.args = { ...deferredArgs, voice_confirmation: true }; break
+        case "key": row.key = "replacement"; break
+        case "removed": q.replies = []; break
+        case "blocked": row.receipt = deferredRefusal; break
+        default: row.receipt = { state: change, receiptId: "newer-receipt", runId: "newer-run" }
+      }
+      secondConversation(q)
+    })
+    const newer = f.saved()
+    assert.deepEqual((await f.open()).value, newer[f.owner])
+    assert.deepEqual(f.saved(), newer)
+    assert.equal(f.io.writes, 1)
+    await f.compete(q => { q.replies = [q.replies[0], deferredReply().replies[0]] })
+    assert.deepEqual((await f.open()).value.replies[1], deferredReply().replies[0])
+    assert.equal(f.io.writes, 2)
+  })
+}
+
+test("Deferred settlement keeps a newer delivery check while recording an independent refusal", async () => {
+  const initial = deferredReply()
+  lockReply(initial, "prior", { ...deferredArgs, conversation_urn: "older", expected_inbound_urn: "",
+    additional_message: true, anchor_message_urn: "outgoing" }, "member")
+  const previous = { state: "queued" as const, receiptId: "older-receipt", runId: "older-run" }
+  initial.replies[0].receipt = previous
+  const f = deferredWindows(initial)
+  await f.defer(q => { q.replies[1].receipt = deferredRefusal },
+    q => { q.replies[0].receipt = { ...previous, state: "sent" } })
+  await f.compete(q => {
+    q.replies[0].receipt = { ...previous, state: "checking", detail: "Delivery is uncertain." }
+    secondConversation(q)
+  })
+  const expected = f.saved()[f.owner]
+  expected.replies[2].receipt = deferredRefusal
+  assert.deepEqual((await f.open()).value, expected)
+  assert.deepEqual(f.saved(), { [f.owner]: expected, [f.sibling]: f.foreign })
+  assert.equal(f.io.writes, 2)
+})
+
+test("Deferred settlement survives writer contention, a stale read and a lost acknowledgement", async () => {
+  const f = deferredWindows(deferredReply())
+  await f.defer(q => { q.replies[0].receipt = deferredReceipt })
+  f.busy.Set(true)
+  try { await assert.rejects(f.open(), /Another window is saving/) }
+  finally { f.busy.Set(false) }
+  assert.equal(f.io.writes, 0)
+  f.io.intervene = () => f.compete()
+  await assert.rejects(f.open(), /Saved drafts changed/)
+  assert.equal(f.io.writes, 1)
+  const newer = f.saved()[f.owner]
+  f.io.lose = true
+  const recovered = await f.open()
+  assert.equal(f.io.lose, false)
+  newer.replies[1].receipt = deferredReceipt
+  assert.deepEqual(recovered.value, newer)
+  assert.deepEqual(f.saved()[f.owner], newer)
+  assert.equal(f.io.writes, 2)
+  assert.equal(f.busy.Get(), false)
+  await recovered.settle(q => { q.replies[1].receipt = { ...deferredReceipt, state: "sent" } })
+  assert.deepEqual((await f.open()).value.replies[1].receipt, { ...deferredReceipt, state: "sent" })
+  assert.deepEqual(f.saved()[f.sibling], f.foreign)
+  assert.equal(f.io.writes, 3)
+})
+
+for (const outcome of [deferredReceipt, deferredRefusal]) {
+  test(`Deferred settlement recovers a foreground ${outcome.state} result after another window saves`, async () => {
+    const f = deferredWindows(deferredReply())
+    const store = await f.open()
+    await f.compete()
+    await assert.rejects(store.settle(q => { q.replies[0].receipt = outcome }), /Saved drafts changed/)
+    assert.equal(store.available, false)
+    const expected = f.saved()[f.owner]
+    assert.equal(expected.replies[0].key, "b")
+    expected.replies[1].receipt = outcome
+    assert.deepEqual((await f.open()).value, expected)
+    assert.deepEqual(f.saved(), { [f.owner]: expected, [f.sibling]: f.foreign })
+    assert.equal(f.io.merges, 1)
+  })
+}
+
+function deferredOutreach() {
+  const f = desktop("/deferred", false)
+  const { connection_id, member_urn } = f.sender
+  const q = blank()
+  q.cards = ["first", "second"].map(row_id => ({ ...f.lead, row_id, connection_id, state: "new" as const, detail: "",
+    profile_url: `https://www.linkedin.com/in/${row_id}`, signal_type: "hiring", observed_at: "2026-01-02T03:04:05Z" }))
+  lockRows(q, "batch", { connection_id, idempotency_key: "batch", account_campaign_id: "campaign", expected_revision: 4,
+    rows: q.cards.map(({ row_id, profile_url, invitation_note, first_message }) => ({ row_id, profile_url, invitation_note, first_message })) }, member_urn)
+  q.activations.push({ sender: connection_id, revision: 8, state: "new", detail: "",
+    review: { sender: f.sender, defaults_revision: 8, person_id: f.person_id, steps: ["after_accept"],
+      after_accept_delay_seconds: 30, follow_up_delay_seconds: 3600, templates: { after_accept: "Hello {first_name}" },
+      previews: { after_accept: "Hello Sam" } } })
+  lockActivation(q, q.activations[0], "sequence", { defaults_revision: 8, account_ids: [connection_id] })
+  return q
+}
+
+for (const outcome of ["accepted", "refused", "conflict", "unsent"]) {
+  test(`Deferred settlement applies separate enrollment and sequence results to the original approvals: ${outcome}`, async () => {
+    const initial = deferredOutreach()
+    const f = deferredWindows(initial)
+    const refused = { ...deferredRefusal, restage: true as const }
+    const activation = outcome === "refused" ? refused : outcome === "conflict" ?
+      { state: "checking" as const, detail: "Check this revision.", conflictRevision: 0 } : { state: "applied" as const, detail: "Active" }
+    const row = outcome === "refused" ? refused : { state: "enrolled" as const, detail: "Enrolled" }
+    await f.defer(q => {
+      if (outcome === "unsent") releaseUnsent(q, "batch")
+      else settleRows(q, "batch", q.cards.map(c => ({ row_id: c.row_id, ...row })))
+    }, q => {
+      if (outcome === "unsent") releaseUnsent(q, "sequence")
+      else Object.assign(q.activations[0], activation)
+    })
+    await f.compete(q => {
+      secondConversation(q)
+      q.cards.reverse()
+      if (outcome !== "unsent") settleRows(q, "batch", [{ row_id: "second", state: "skipped", detail: "Already present" }])
+    })
+    const expected = f.saved()[f.owner]
+    if (outcome === "unsent") {
+      releaseUnsent(expected, "batch")
+      releaseUnsent(expected, "sequence")
+    } else {
+      Object.assign(expected.cards[1], row)
+      Object.assign(expected.activations[0], activation)
+    }
+    assert.deepEqual((await f.open()).value, expected)
+    assert.deepEqual(f.saved(), { [f.owner]: expected, [f.sibling]: f.foreign })
+    assert.equal(f.io.writes, 2)
+  })
+}
+
+for (const change of ["request", "member", "partial release", "terminal"]) {
+  test(`Deferred settlement preserves changed enrollment and sequence approvals: ${change}`, async () => {
+    const f = deferredWindows(deferredOutreach())
+    await f.defer(q => {
+      if (change === "partial release") releaseUnsent(q, "batch")
+      else settleRows(q, "batch", q.cards.map(c => ({ row_id: c.row_id, state: "enrolled", detail: "Added" })))
+    }, q => { Object.assign(q.activations[0], { state: "applied", detail: "Active" }) })
+    await f.compete(q => {
+      secondConversation(q)
+      const a = q.activations[0]
+      if (change === "request") {
+        q.enrollments[0].request.expected_revision = 7
+        a.review.previews.after_accept = "Hello Pat"
+      } else if (change === "member") {
+        q.enrollments[0].sender_urn = "other"
+        a.review.sender.member_urn = "other"
+      } else if (change === "partial release") {
+        q.cards[0].signal_summary = "Changed evidence."
+        a.conflictRevision = 3
+      } else {
+        settleRows(q, "batch", q.cards.map(c => ({ row_id: c.row_id, state: "blocked", detail: "Stopped" })))
+        Object.assign(a, { state: "blocked", detail: "Paused" })
+      }
+    })
+    const newer = f.saved()
+    assert.deepEqual((await f.open()).value, newer[f.owner])
+    assert.deepEqual(f.saved(), newer)
+    assert.equal(f.io.writes, 1)
   })
 }

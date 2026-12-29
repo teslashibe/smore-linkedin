@@ -706,11 +706,24 @@ test("activation locks retain the reviewed defaults, local key and account acros
   assert.ok(saved.request)
   const active = { account_id: sender.connection_id, sender_urn: sender.member_urn, defaults_revision: 6,
     status: "active", inherits: true, exceptions: null }
+  const connected = { ...sender, status: "connected" }
+  const listing = { connections: [connected] }
+  const check = ["smore_list_linkedin_connections", {}]
+  const reads = [check, ["smore_get_linkedin_account_automation", account]]
   for (const change of [{ account_id: "another" }, { sender_urn: "other" }, { defaults_revision: 5 }, { inherits: false }, {}]) {
-    const f = fixture([{ connections: [{ ...sender, status: "connected" }] }, { ...active, ...change }])
+    const f = fixture([listing, { ...active, ...change }, listing])
     const result = await reconcileSequence(f.api, saved.request, saved.review.sender)
     assert.equal(result.state, Object.keys(change).length ? "checking" : "applied")
-    assert.deepEqual(f.calls, [["smore_list_linkedin_connections", {}], ["smore_get_linkedin_account_automation", account]])
+    assert.deepEqual(f.calls, Object.keys(change).length ? reads : [...reads, check])
+    assert.deepEqual(memory.saved().activations, [locked])
+  }
+  for (const last of [new Error("Offline"), { connections: [] }, ...[
+    { status: "disconnected" }, { connection_id: "other" }, { member_urn: "foreign" }, { display_name: "Renamed" },
+  ].map(change => ({ connections: [{ ...connected, ...change }] }))]) {
+    const f = fixture([listing, active, last])
+    const result = await reconcileSequence(f.api, saved.request, saved.review.sender)
+    assert.equal(result.state, "checking")
+    assert.deepEqual(f.calls, [...reads, check])
     assert.deepEqual(memory.saved().activations, [locked])
   }
 })

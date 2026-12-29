@@ -626,7 +626,10 @@ export async function reconcileSequence(api: Contract, request: Data, reviewed: 
     const sender = await senderFor(api, selected.connection_id)
     if (sender.member_urn === reviewed.member_urn && selected.member_urn === reviewed.member_urn) {
       const result = await accountSequence(api, sender, request.defaults_revision, conflictRevision)
-      if (result.state !== "checking") return result
+      if (result.state !== "checking") {
+        const current = await senderFor(api, selected.connection_id)
+        if (current.member_urn === sender.member_urn && current.display_name === sender.display_name) return result
+      }
     }
   } catch {}
   return conflictRevision === undefined ? uncertainSequence() : { ...uncertainSequence(), conflictRevision }

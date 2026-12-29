@@ -75,10 +75,21 @@ export function conversationName(row: Conversation) {
   return row.person?.name?.trim() || row.person?.first_name?.trim() || row.recipient_urn || "LinkedIn member"
 }
 
-export function sameMessage(a?: Message, b?: Message) {
+function sameObservation(a?: Message, b?: Message) {
   return !!a && !!b && a.urn === b.urn && a.conversation_urn === b.conversation_urn &&
     a.recipient_urn === b.recipient_urn && a.sender_urn === b.sender_urn && a.direction === b.direction &&
-    a.kind === b.kind && a.provenance !== "invitation" && b.provenance !== "invitation" && a.body === b.body
+    a.kind === b.kind && (a.provenance ?? "") === (b.provenance ?? "") && a.body === b.body &&
+    a.sent_at === b.sent_at && !!a.has_attachment === !!b.has_attachment
+}
+
+export function sameMessage(a?: Message, b?: Message) {
+  return a?.provenance !== "invitation" && sameObservation(a, b)
+}
+
+export function sameAnchor(a: Conversation, b: Conversation) {
+  return a.sender_urn === b.sender_urn && a.urn === b.urn && a.recipient_urn === b.recipient_urn &&
+    conversationName(a) === conversationName(b) &&
+    ((!a.last_message && !b.last_message) || sameObservation(a.last_message, b.last_message))
 }
 
 export function messageLabel(message: Message) {
@@ -154,9 +165,7 @@ export async function listConversations(api: Contract, senderUrn: string | undef
       }
       const key = conversationKey(row)
       const prior = rows.get(key)
-      if (prior && (prior.recipient_urn !== row.recipient_urn || prior.last_message?.urn !== row.last_message?.urn)) {
-        throw new Error(refreshThread)
-      }
+      if (prior && !sameAnchor(prior, row)) throw new Error(refreshThread)
       if (!prior || row.pending?.some(message => message.state === "send_unknown")) rows.set(key, row)
     }
   }
@@ -170,7 +179,7 @@ export async function readThread(api: Contract, row: Conversation, dispatch?: Di
     deliveryUncertain: row.pending?.some(p => p.state === "send_unknown") ?? false }
   if (row.invitation_context) thread.invitation_context = row.invitation_context
   if (!nonblank(row.urn)) return thread
-  const seen = new Set<string>()
+  const seen = new Map<string, Message>()
   let first = true
   for await (const page of pages<Message>(api, "smore_get_linkedin_conversation", args, dispatch)) {
     if (first) {
@@ -182,8 +191,12 @@ export async function readThread(api: Contract, row: Conversation, dispatch?: Di
     for (const message of page.items) {
       if (!nonblank(message?.urn) || message.conversation_urn !== row.urn || message.recipient_urn !== row.recipient_urn ||
           typeof message.body !== "string") throw new Error(refreshThread)
-      if (seen.has(message.urn)) continue
-      seen.add(message.urn)
+      const prior = seen.get(message.urn)
+      if (prior) {
+        if (!sameObservation(prior, message)) throw new Error(refreshThread)
+        continue
+      }
+      seen.set(message.urn, message)
       if (!thread.newest_urn) thread.newest_urn = message.urn
       if (message.urn === thread.invitation_context?.provider_message_urn) continue
       if (message.provenance === "invitation") {

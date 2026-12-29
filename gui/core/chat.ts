@@ -1,7 +1,7 @@
 import { chatTools, Evidence } from "./evidence"
 import { Refusal } from "./contract"
-import { activationFor, record, sameSender, steps, text, validICP, type ICP, type Input, type QueueStore } from "./queue"
-import { citedSignal, dedupe, profile, reviewSequence, temporaryRefusal, type Lead, type Sender, type Sequence, type Step } from "../adapter"
+import { activationBlocked, activationFor, record, sameSender, steps, text, validICP, type Activation, type ICP, type Input, type QueueStore } from "./queue"
+import { citedSignal, dedupe, profile, reviewSequence, temporaryRefusal, type Lead, type Sender, type Sequence, type SequenceReview, type Step } from "../adapter"
 import type { BeforeSend, Contract, Dispatch, Settings, Writing } from "./types"
 
 interface Call {
@@ -60,6 +60,17 @@ async function sequence(api: Contract, id: string, revision: unknown, person_id:
   }
   return reviewSequence(api, id, { templates, steps: saved.steps, person_id, defaults_revision: saved.revision,
     after_accept_delay_seconds: saved.after_accept_delay_seconds, follow_up_delay_seconds: saved.follow_up_delay_seconds })
+}
+
+function correctedPreview(before: SequenceReview, after: SequenceReview) {
+  return before.after_accept_delay_seconds === after.after_accept_delay_seconds &&
+    before.follow_up_delay_seconds === after.follow_up_delay_seconds && before.steps.length === after.steps.length &&
+    before.steps.every((step, i) => step === after.steps[i] && before.templates[step] === after.templates[step]) &&
+    (before.person_id !== after.person_id || before.steps.some(step => before.previews[step] !== after.previews[step]))
+}
+
+function contactPreview(person = "") {
+  return { person, staged: new Set<string>() }
 }
 
 type PendingDraft = { id: string; type: string; state: string; after: number; threshold?: number; reading?: boolean }
@@ -184,7 +195,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
   let binding = ""
   let epoch = 0
   let evidence = Evidence()
-  let previewPerson = ""
+  let latestPreview = contactPreview()
   let disposed = false
 
   async function handle(request: Call, live: () => boolean, deadline: number) {
@@ -207,12 +218,16 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       if (method !== "tools/list") throw new Refusal("signed_out")
       binding = key
       evidence = Evidence()
-      previewPerson = ""
     }
+    const name = method === "tools/call" ? params?.name : undefined
+    const previewing = name === "smore_preview_linkedin_template"
+    if (fresh || previewing) latestPreview = contactPreview()
+    const preview = latestPreview
     const local = await target(directory, sessionId, member, method === "tools/list")
     const check = () => {
       if (!live() || !member() || (local && !local.current()) || binding !== key) throw new Refusal("signed_out")
       if (Date.now() >= deadline) throw new Refusal("offline")
+      if (name === "ollie_stage_sequence" && preview !== latestPreview) throw new Refusal("revision_conflict")
     }
     check()
     if (fresh && local) local.drafts = new Map()
@@ -246,7 +261,6 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       },
     }
     const api = local ? local.watch(checked) : checked
-    const name = params?.name
     const args = params?.arguments ?? {}
     if (method !== "tools/call" || !text(name) || !record(args)) throw new Refusal("invalid_request")
     if (name === "smore_draft_linkedin_message" || name === "ollie_check_draft") {
@@ -263,13 +277,11 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       if (name === "smore_list_linkedin_people" && !(await api.tools()).find(t => t.name === name)?.inputSchema.properties?.skip_active) {
         delete input.skip_active
       }
-      const preview = name === "smore_preview_linkedin_template"
-      if (preview) previewPerson = ""
       const result = await api.call(name, input)
-      if (preview && args.text === undefined && text(args.person_id) && record(result) &&
+      if (previewing && preview === latestPreview && args.text === undefined && text(args.person_id) && record(result) &&
           result.person_id === args.person_id && result.name === args.name && typeof result.revision === "number" &&
           Number.isSafeInteger(result.revision) && result.revision > 0 && text(result.text) && result.over_limit === false &&
-          Array.isArray(result.missing) && !result.missing.length) previewPerson = args.person_id
+          Array.isArray(result.missing) && !result.missing.length) latestPreview = contactPreview(args.person_id)
       if (evidence.lookup(name)) return evidence.observe(name, result)
       return result
     }
@@ -301,9 +313,15 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       const { rows } = await dedupe(api, leads)
       let staged = 0
       await local.queue.update(q => {
-        const sender = selected.member_urn
-        const refused = new Set(q.enrollments.filter(e => e.sender_urn === sender && e.request.connection_id === id).map(e => e.key))
-        const known = new Set(q.cards.filter(c => !c.key || !refused.has(c.key) || !temporaryRefusal(c)).map(c => profile(c.profile_url)))
+        const enrollments = new Map(q.enrollments.map(e => [e.key, e]))
+        const known = new Set<string>()
+        for (const card of q.cards) {
+          const prior = card.key && enrollments.get(card.key)
+          if (prior && text(prior.sender_urn) && prior.sender_urn === selected.member_urn &&
+              text(card.connection_id) && prior.request.connection_id === card.connection_id &&
+              temporaryRefusal(card.connection_id === id ? card : { state: card.state, detail: card.detail })) continue
+          known.add(profile(card.profile_url))
+        }
         for (const row of rows) {
           const key = profile(row.profile_url)
           if (known.has(key)) continue
@@ -315,21 +333,27 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       return { staged, skipped: leads.length - staged }
     }
     if (name === "ollie_stage_sequence") {
-      const review = await sequence(api, id, args.defaults_revision, previewPerson)
+      const before = local.queue.value.activations.find(a => a.sender === id && a.revision === args.defaults_revision)
+      const review = await sequence(api, id, args.defaults_revision, preview.person)
       const revision = review.defaults_revision
+      const card: Activation = { sender: id, revision, review, state: "new", detail: "" }
       await local.queue.update(q => {
         if (!sameSender(review.sender, selected)) throw new Refusal("connection_required")
-        if (q.activations.some(a => activationFor(a, selected) && (a.revision > revision || a.state === "checking" ||
-            (a.revision === revision && a.state !== "new" && !temporaryRefusal(a))))) throw new Refusal("revision_conflict")
+        if (local.queue.locks?.sequence(selected.member_urn, revision) || activationBlocked(q, card, temporaryRefusal)) {
+          throw new Refusal("revision_conflict")
+        }
         const prior = q.activations.find(a => a.sender === id && a.revision === revision)
+        if (JSON.stringify(prior) !== JSON.stringify(before)) throw new Refusal("revision_conflict")
         if (prior) {
-          const replaced = prior.state === "new" && !sameSender(prior.review.sender, review.sender)
+          const replaced = prior.state === "new" && (!sameSender(prior.review.sender, review.sender) ||
+            (!preview.staged.has(id) && correctedPreview(prior.review, review)))
           const refused = temporaryRefusal(prior) && prior.review.sender.member_urn === review.sender.member_urn
           if (!replaced && !refused) throw new Refusal("revision_conflict")
         }
         q.activations = q.activations.filter(a => a !== prior && (a.state !== "new" || !activationFor(a, selected)))
-        q.activations.unshift({ sender: id, revision, review, state: "new", detail: "" })
+        q.activations.unshift(card)
       }, verify)
+      preview.staged.add(id)
       return { staged: true, defaults_revision: revision }
     }
     throw new Refusal("missing_scope")
@@ -343,7 +367,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
     epoch++
     for (const id of pending.keys()) remove(id)
     binding = ""
-    previewPerson = ""
+    latestPreview = contactPreview()
     evidence = Evidence()
     if (!disposed && current()) task.defer(() => { if (!disposed && !binding && current()) detached() })
   }
