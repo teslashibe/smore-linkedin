@@ -180,7 +180,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
   }
 
   function activation(a: Activation, checking: boolean) {
-    return card(`sequence:${a.revision}`, [
+    return card(`sequence:${a.sender}:${a.revision}`, [
       row(title("Outreach sequence"), ui.badge({ text: sequenceStatus[a.state], variant: a.state === "new" ? "accent" : "subtle" })),
       caption(`${a.review.sender.display_name} · Revision ${a.revision}`), body(sequenceSummary(a)),
       a.detail ? note(a.detail) : null,
@@ -253,7 +253,9 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
     const { pending, thread, recording } = state
     if (state.waitingForOllie) return null
     if (pending) return card("pending", [
-      title(delivery[pending.receipt.state]), body(pending.args.body),
+      title(delivery[pending.receipt.state]),
+      pending.sender_urn || pending.args.connection_id === state.sender?.connection_id ? body(pending.args.body) :
+        note("A previous connection has a pending reply in this conversation."),
       note(pending.receipt.detail || "Waiting for delivery confirmation. Check the status before sending again."),
       button("check", "Check delivery", { icon: "refresh" }),
     ])

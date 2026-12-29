@@ -253,7 +253,8 @@ export function OllieFolder(process: ProcessService, directory: string, session:
     if (name === "queue" && legacy && Object.hasOwn(data.sessions, legacy)) {
       const prior = data.sessions[legacy]
       if (!validate(prior, name)) throw new Error("Invalid saved data")
-      value = { ...value, replies: [...value.replies, ...prior.replies] }
+      value = { ...value, replies: [...value.replies, ...prior.replies],
+        activations: [...value.activations, ...prior.activations.filter((a: Files["queue"]["activations"][number]) => a.key)] }
       if (!validate(value, name)) throw new Error("Invalid saved data")
     }
     if (remember) saved.set(name, { version, sessions: data.sessions })
@@ -296,8 +297,10 @@ export function OllieFolder(process: ProcessService, directory: string, session:
           const keys = new Set(prior.replies.map(r => r.key))
           const replies = queue.replies.filter(r => keys.has(r.key))
           if (replies.length !== keys.size) throw new Error("Invalid saved data")
-          sessions[legacy] = { ...prior, replies }
-          sessions[session] = { ...queue, replies: queue.replies.filter(r => !keys.has(r.key)) }
+          const approvals = new Set(prior.activations.flatMap(a => a.key ? [a.key] : []))
+          const owned = (a: Files["queue"]["activations"][number]) => !!a.key && approvals.has(a.key)
+          sessions[legacy] = { ...prior, replies, activations: [...prior.activations.filter(a => !a.key), ...queue.activations.filter(owned)] }
+          sessions[session] = { ...queue, replies: queue.replies.filter(r => !keys.has(r.key)), activations: queue.activations.filter(a => !owned(a)) }
         }
         next.set(name, sessions)
         return { name, version: before.version, write: JSON.stringify({ version: 1, sessions }) }

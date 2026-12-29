@@ -3,6 +3,7 @@ import type { BeforeSend, Contract, Dispatch, Receipt } from "./core/types"
 export const inboxFilters = ["Waiting on you", "All", "Done"] as const
 export type InboxFilter = typeof inboxFilters[number]
 export type InboxSender = { connection_id: string; member_urn?: string; can_send?: boolean }
+type InboxGuard = { start(): void; beforeSend: BeforeSend }
 export type ConversationMark = "done" | "waiting_on_us"
 
 export interface InvitationContext {
@@ -127,11 +128,12 @@ type Page<T> = {
   checked_at?: string | null
 }
 
-async function* pages<T>(api: Contract, name: string, args: Record<string, string>) {
+async function* pages<T>(api: Contract, name: string, args: Record<string, string>, dispatch?: Dispatch) {
   const seen = new Set<string>()
   let cursor = ""
   do {
-    const page: Page<T> = await api.call<Page<T>>(name, { ...args, limit: 100, ...(cursor ? { cursor } : {}) })
+    const page: Page<T> = await api.call<Page<T>>(name, { ...args, limit: 100, ...(cursor ? { cursor } : {}) },
+      undefined, undefined, dispatch)
     if (!Array.isArray(page?.items) || (page.next_cursor !== undefined && typeof page.next_cursor !== "string")) {
       throw new Error("Couldn’t read this inbox page. Refresh the inbox.")
     }
@@ -142,10 +144,10 @@ async function* pages<T>(api: Contract, name: string, args: Record<string, strin
   } while (cursor)
 }
 
-export async function listConversations(api: Contract, senderUrn: string | undefined): Promise<Conversation[]> {
+export async function listConversations(api: Contract, senderUrn: string | undefined, dispatch?: Dispatch): Promise<Conversation[]> {
   if (!nonblank(senderUrn)) throw new Error(selectSender)
   const rows = new Map<string, Conversation>()
-  for await (const page of pages<Conversation>(api, "smore_list_linkedin_conversations", { sender_urn: senderUrn })) {
+  for await (const page of pages<Conversation>(api, "smore_list_linkedin_conversations", { sender_urn: senderUrn }, dispatch)) {
     for (const row of page.items) {
       if (row?.sender_urn !== senderUrn || typeof row.urn !== "string" || (!row.urn && !nonblank(row.recipient_urn))) {
         throw new Error(refreshThread)
@@ -161,7 +163,7 @@ export async function listConversations(api: Contract, senderUrn: string | undef
   return [...rows.values()]
 }
 
-export async function readThread(api: Contract, row: Conversation): Promise<Thread> {
+export async function readThread(api: Contract, row: Conversation, dispatch?: Dispatch): Promise<Thread> {
   if (!nonblank(row.sender_urn)) throw new Error(selectSender)
   const args = { sender_urn: row.sender_urn, conversation_urn: row.urn }
   const thread: Thread = { ...args, newest_urn: "", messages: [], inbox_complete: false, checked_at: null,
@@ -170,7 +172,7 @@ export async function readThread(api: Contract, row: Conversation): Promise<Thre
   if (!nonblank(row.urn)) return thread
   const seen = new Set<string>()
   let first = true
-  for await (const page of pages<Message>(api, "smore_get_linkedin_conversation", args)) {
+  for await (const page of pages<Message>(api, "smore_get_linkedin_conversation", args, dispatch)) {
     if (first) {
       thread.inbox_complete = page.inbox_complete === true
       thread.checked_at = page.checked_at ?? null
@@ -267,14 +269,15 @@ export async function pollReply(api: Contract, receiptId: string, args?: ReplyAr
   return { ...checking, runId }
 }
 
-export async function markConversation(api: Contract, row: Conversation, mark: ConversationMark): Promise<Conversation> {
+export async function markConversation(api: Contract, row: Conversation, mark: ConversationMark, guard?: InboxGuard): Promise<Conversation> {
   if (!nonblank(row.urn) || !nonblank(row.sender_urn) || (mark !== "done" && mark !== "waiting_on_us")) {
     throw new Error("Open a tracked conversation before marking it.")
   }
   const result = await api.call<{
     sender_urn: string; conversation_urn: string; conversation_state: ConversationMark
     conversation_state_at: string | null; conversation_state_by: string
-  }>("smore_mark_linkedin_conversation", { sender_urn: row.sender_urn, conversation_urn: row.urn, mark })
+  }>("smore_mark_linkedin_conversation", { sender_urn: row.sender_urn, conversation_urn: row.urn, mark },
+    undefined, guard?.beforeSend, guard)
   if (result?.sender_urn !== row.sender_urn || result.conversation_urn !== row.urn || result.conversation_state !== mark) {
     throw new Error(refreshThread)
   }
@@ -335,13 +338,14 @@ function refreshProblem(error: unknown) {
   return stored(classifyRefusal(error) ?? "S’more couldn’t confirm the refresh.")
 }
 
-async function requestRefresh(api: Contract, connection_id: string): Promise<Refresh> {
+async function requestRefresh(api: Contract, connection_id: string, guard?: InboxGuard): Promise<Refresh> {
   const available = new Set((await api.tools()).map(tool => tool.name))
   const manual = "smore_refresh_linkedin_inbox"
   const sync = "smore_sync_linkedin_activity"
   if (available.has(manual)) {
     try {
-      const result = await api.call<{ state: string; reason?: string; available_at?: string }>(manual, { connection_id })
+      const result = await api.call<{ state: string; reason?: string; available_at?: string }>(manual, { connection_id },
+        undefined, guard?.beforeSend, guard)
       if (result?.state === "queued" || result?.state === "running") {
         return { mode: "manual", notice: "An inbox check is underway. Showing stored conversations until it finishes." }
       }
@@ -358,7 +362,8 @@ async function requestRefresh(api: Contract, connection_id: string): Promise<Ref
   }
   if (available.has(sync)) {
     try {
-      const result = await api.call<{ run_id: string; due_at: string; reason: string }>(sync, { connection_id })
+      const result = await api.call<{ run_id: string; due_at: string; reason: string }>(sync, { connection_id },
+        undefined, guard?.beforeSend, guard)
       if (!nonblank(result?.run_id)) return stored("S’more couldn’t confirm the next inbox check.")
       return { mode: "sync", notice: "S’more has scheduled an inbox check. Showing stored conversations until it finishes." }
     } catch (error) {
@@ -368,9 +373,9 @@ async function requestRefresh(api: Contract, connection_id: string): Promise<Ref
   return stored("Inbox checks are unavailable in this workspace.")
 }
 
-export async function refreshInbox(api: Contract, sender: InboxSender): Promise<Refresh & { conversations: Conversation[] }> {
+export async function refreshInbox(api: Contract, sender: InboxSender, guard?: InboxGuard): Promise<Refresh & { conversations: Conversation[] }> {
   const { connection_id, member_urn } = sender
   if (!nonblank(connection_id) || !nonblank(member_urn)) throw new Error(selectSender)
-  const refresh = await requestRefresh(api, connection_id)
-  return { ...refresh, conversations: await listConversations(api, member_urn) }
+  const refresh = await requestRefresh(api, connection_id, guard)
+  return { ...refresh, conversations: await listConversations(api, member_urn, guard) }
 }

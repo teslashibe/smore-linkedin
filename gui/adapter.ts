@@ -398,7 +398,7 @@ const newReview = (detail: string) => `${detail} Ask Ollie to prepare a new revi
 const savedRefusals = new Set(["The LinkedIn approval ended. Review it in S’more.",
   ...[...temporaryRefusals.values()].flatMap(detail => [detail, newReview(detail)])])
 
-export function temporaryEnrollment(row: { state: string; detail: string; restage?: true }) {
+export function temporaryRefusal(row: { state: string; detail: string; restage?: true }) {
   return row.state === "blocked" && (row.restage === true || savedRefusals.has(row.detail))
 }
 
@@ -618,12 +618,13 @@ async function accountSequence(api: Contract, sender: Sender, revision: number, 
   return uncertainSequence()
 }
 
-export async function reconcileSequence(api: Contract, request: Data, reviewed: Sender, conflictRevision?: number): Promise<SequenceResult> {
+export async function reconcileSequence(api: Contract, request: Data, reviewed: Sender, conflictRevision?: number,
+    selected = reviewed): Promise<SequenceResult> {
   if (!integer(request.defaults_revision) || !Array.isArray(request.account_ids) ||
       request.account_ids.length !== 1 || request.account_ids[0] !== reviewed.connection_id) return uncertainSequence()
   try {
-    const sender = await senderFor(api, request.account_ids[0])
-    if (sender.member_urn === reviewed.member_urn) {
+    const sender = await senderFor(api, selected.connection_id)
+    if (sender.member_urn === reviewed.member_urn && selected.member_urn === reviewed.member_urn) {
       const result = await accountSequence(api, sender, request.defaults_revision, conflictRevision)
       if (result.state !== "checking") return result
     }

@@ -10,7 +10,7 @@ export type Activation = {
   revision: number; sender: string; review: SequenceReview; state: "new" | SequenceResult["state"]
   detail: string; key?: string; request?: Input; restage?: true; conflictRevision?: number
 }
-export type Reply = { key: string; args: ReplyArgs; receipt: Receipt }
+export type Reply = { key: string; args: ReplyArgs; receipt: Receipt; sender_urn?: string }
 export type Queue = { cards: Card[]; activations: Activation[]; replies: Reply[]; enrollments: Enrollment[] }
 export type Files = { queue: Queue; icp: ICP | null; settings: Settings }
 export const blank = (): Queue => ({ cards: [], activations: [], replies: [], enrollments: [] })
@@ -98,7 +98,8 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
     activations.add(id)
     if (a.state === "checking") checking.add(a.sender)
   }
-  return q.replies.every(r => r && unique(r.key) && text(r.args?.connection_id) && text(r.args.conversation_urn) &&
+  return q.replies.every(r => r && unique(r.key) && (r.sender_urn === undefined || text(r.sender_urn)) &&
+    text(r.args?.connection_id) && text(r.args.conversation_urn) &&
     (r.args.additional_message ? r.args.additional_message === true && r.args.expected_inbound_urn === "" && text(r.args.anchor_message_urn) :
       text(r.args.expected_inbound_urn) && r.args.anchor_message_urn === undefined) &&
     text(r.args.body) && ["checking", "queued", "submitted", "blocked", "sent"].includes(r.receipt?.state) &&
@@ -124,10 +125,14 @@ export function lockRows(q: Queue, key: string, request: Input, sender_urn: stri
   q.enrollments.push({ key, sender_urn, request, ids })
 }
 
+export function activationFor(a: Activation, sender: Sender) {
+  return a.sender === sender.connection_id || a.review.sender.member_urn === sender.member_urn
+}
+
 export function lockActivation(q: Queue, card: Activation, key: string, request: Input) {
   const entry = q.activations.find(a => a.sender === card.sender && a.revision === card.revision)
   if (!entry || entry.state !== "new" || JSON.stringify(entry) !== JSON.stringify(card) || !exactActivation(entry, request) ||
-      q.activations.some(a => a.sender === card.sender && a.state === "checking")) throw locked()
+      q.activations.some(a => a.state === "checking" && activationFor(a, card.review.sender))) throw locked()
   Object.assign(entry, { key, request, state: "checking" })
 }
 
@@ -160,23 +165,29 @@ export function settleRows(q: Queue, key: string, results: RowResult[]) {
   }
 }
 
-export function pendingReply(q: Queue, id: string, conversation: string) {
-  return q.replies.find(r => r.args.connection_id === id && r.args.conversation_urn === conversation &&
+function sameConversation(r: Reply, id: string, conversation: string, member?: string) {
+  if (r.args.conversation_urn !== conversation) return false
+  if (!member) return r.args.connection_id === id
+  return !r.sender_urn || r.sender_urn === member
+}
+
+export function pendingReply(q: Queue, id: string, conversation: string, member?: string) {
+  return q.replies.find(r => sameConversation(r, id, conversation, member) &&
     !["sent", "blocked"].includes(r.receipt.state))
 }
 
-export function blockedReply(q: Queue, id: string, conversation: string, anchor: string) {
-  const latest = q.replies.find(r => r.args.connection_id === id && r.args.conversation_urn === conversation &&
+export function blockedReply(q: Queue, id: string, conversation: string, anchor: string, member?: string) {
+  const latest = q.replies.find(r => sameConversation(r, id, conversation, member) &&
     (r.args.anchor_message_urn ?? r.args.expected_inbound_urn) === anchor)
   if (latest?.receipt.state === "blocked" && text(latest.receipt.detail)) return latest.receipt.detail
 }
 
-export function lockReply(q: Queue, key: string, args: ReplyArgs) {
-  if (pendingReply(q, args.connection_id, args.conversation_urn) ||
-      q.replies.some(r => r.receipt.state === "sent" && r.args.connection_id === args.connection_id &&
-        r.args.conversation_urn === args.conversation_urn && r.args.expected_inbound_urn === args.expected_inbound_urn &&
+export function lockReply(q: Queue, key: string, args: ReplyArgs, sender_urn?: string) {
+  if (pendingReply(q, args.connection_id, args.conversation_urn, sender_urn) ||
+      q.replies.some(r => r.receipt.state === "sent" && sameConversation(r, args.connection_id, args.conversation_urn, sender_urn) &&
+        r.args.expected_inbound_urn === args.expected_inbound_urn &&
         r.args.anchor_message_urn === args.anchor_message_urn)) throw locked()
-  q.replies.unshift({ key, args, receipt: { state: "checking" } })
+  q.replies.unshift({ key, args, receipt: { state: "checking" }, ...(sender_urn && { sender_urn }) })
 }
 
 export function releaseUnsent(q: Queue, key: string) {
@@ -218,9 +229,8 @@ export function LocalQueues() {
       version = JSON.stringify(value)
       for (const change of pending.get(key) ?? []) {
         if (version !== change.before) continue
-        await write(change.after)
+        await save(change.after)
         value = change.after
-        version = JSON.stringify(value)
       }
       if (current()) pending.delete(key)
       return value

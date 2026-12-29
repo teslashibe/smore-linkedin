@@ -29,6 +29,8 @@ If you approved research access and S’more is still loading its research tools
 
 An approval and its unique key are saved before submission. If you see **Checking**, use **Check status** or **Check delivery**. These checks only read the existing request’s status. If a receipt is missing, verify the original campaign or conversation in S’more. Keep the queue file intact while any result is uncertain.
 
+Reconnecting the same LinkedIn member under a new connection keeps pending replies and sequence approvals locked. Older replies may lack a member ID. In that case Ollie keeps the conversation locked and hides the pending text on a different connection. If another standalone window is saving, reload after it finishes and check the saved status before approving anything.
+
 If Ollie disconnects, the Camp inbox stays read-only until Ollie reconnects and loads the saved approvals. Reconnecting waits for any pending approval or preference save. **Check delivery** and **Check status** can read new results while an hourly inbox or policy update is still running. A failed delivery check leaves that reply pending while other conversations continue to update. If S’more reports that a conversation changed, refresh it. A new or edited message opens with an empty reply box.
 
 If S’more refuses a request because of a sending window, limit, credit shortage, paused workspace or expired approval, check the reason in the thread or under **Outreach → All**. Once the restriction clears, review your reply again or ask Ollie to prepare the affected leads or sequence again. Confirm the new review explicitly. Refreshing alone never resubmits a request.

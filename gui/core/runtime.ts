@@ -72,7 +72,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const legacy = auth.camp ? JSON.stringify([...identity, auth.camp.profile]) : undefined
   const validate = (value: Files[keyof Files], kind: keyof Files) => validFile(value, kind, citedSignal)
   const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate, legacy) : undefined
-  const standalone = !member && !auth.camp ? Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate) : undefined
+  const standalone = !member && !auth.camp ? Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate,
+    file => ctx.GetService("Store").Memory(JSON.stringify([directory, file]), false)) : undefined
   const local = standalone && localQueues(key, ready, () => standalone.read("queue", blank()), (q, verify) => standalone.write("queue", q, verify))
   const disk = member ?? standalone
   const api = watch(Contract(blueprint, Transport(auth, current)))
@@ -89,6 +90,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   let replyAnchor: { name: string; message?: Message } | undefined
   let requested = 0
   let observed = 0
+  let latestListing: unknown
   let senderRevision = 0
   let unavailable = 0
   let belowThreshold = 0
@@ -102,13 +104,14 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   }), ready, redraw, member?.finishSettlement ?? local?.finishSettlement)
   function redraw() {
     if (!current() || disposed) return
-    const id = state.sender?.connection_id
+    const sender = state.sender
+    const id = sender?.connection_id
     state.cards = rank(queue.value.cards.filter(row => row.connection_id === id))
-    state.activations = queue.value.activations.filter(a => a.sender === id &&
-      (a.state !== "new" || sameSender(a.review.sender, state.sender)))
-    state.pending = id && state.thread ? pendingReply(queue.value, id, state.thread.conversation_urn) : undefined
+    state.activations = sender ? queue.value.activations.filter(a => a.state === "new" ? sameSender(a.review.sender, sender) :
+      a.review.sender.member_urn === sender.member_urn) : []
+    state.pending = id && state.thread ? pendingReply(queue.value, id, state.thread.conversation_urn, sender.member_urn) : undefined
     state.blocked = id && state.thread && !state.pending ?
-      blockedReply(queue.value, id, state.thread.conversation_urn, state.thread.newest_urn) : undefined
+      blockedReply(queue.value, id, state.thread.conversation_urn, state.thread.newest_urn, sender.member_urn) : undefined
     state.badge = ready() ? state.cards.filter(c => c.state === "new").length + inboxCounts(state.conversations)["Waiting on you"] : 0
     refresh()
   }
@@ -182,6 +185,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
         const value = await client.call<T>(name, input, key, beforeSend, { start() { order = ++requested } })
         if (!ready() || order < observed) return value
         observed = order
+        latestListing = value
         const latest = new Map<string, Connection | undefined>()
         const rows = (value as Accounts)?.connections
         if (Array.isArray(rows)) for (const row of rows) {
@@ -241,7 +245,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
     const url = text(result.connect_url) && result.connect_url.startsWith(base + "/app/") ? result.connect_url : ""
     const chosen = senders.find(s => s.connection_id === preferred) ?? (!preferred && senders.length === 1 ? senders[0] : undefined)
-    return { chosen, url, tools, senders }
+    return { chosen, url, tools, senders, listing: result }
   }
   function choose({ chosen, url, tools, senders }: Awaited<ReturnType<typeof readAccounts>>) {
     if (chosen) guardSender(chosen)
@@ -297,8 +301,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     state.policy = undefined
     const sender = state.sender
     if (!sender) return
+    const before = senderRevision
     const latest = await readPolicy(sender)
-    if (state.sender === sender) state.policy = latest
+    if (state.sender === sender && before === senderRevision) state.policy = latest
   }
   async function persistSettings(next: Files["settings"], optOut = false, verify?: () => void) {
     if (!ready() || !disk || !queue.available) throw new Refusal("signed_out")
@@ -342,9 +347,16 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   async function inbox(before = inboxVersion) {
     const sender = state.sender
     if (!sender) return
-    const rows = await listConversations(api, sender.member_urn)
-    if (sender !== state.sender || before !== inboxVersion) return
-    displayInbox(rows)
+    const revision = senderRevision
+    const active = () => ready() && sender === state.sender && before === inboxVersion && revision === senderRevision
+    try {
+      const rows = await listConversations(api, sender.member_urn, {
+        start() { if (!active()) throw new Refusal("connection_required") },
+      })
+      if (active()) displayInbox(rows)
+    } catch (error) {
+      if (active()) throw error
+    }
   }
   function displayInbox(rows: Conversation[]) {
     state.conversations = rows
@@ -360,8 +372,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const sender = state.sender
     if (!sender || !connected(sender)) return
     if (ready() && queue.available) {
-      void approvals.checkReplies(sender.connection_id).catch(problem)
-      void approvals.check(sender.connection_id).catch(problem)
+      void approvals.checkReplies(sender).catch(problem)
+      void approvals.check(sender).catch(problem)
     }
     const results = await Promise.allSettled([policy(), inbox(before)])
     for (const result of results) if (result.status === "rejected") problem(result.reason)
@@ -370,7 +382,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const previous = state.sender
     const before = inboxVersion
     const accounts = await readAccounts()
-    if (!ready() || writing || previous !== state.sender) return
+    if (!ready() || writing || previous !== state.sender || accounts.listing !== latestListing) return
     choose(accounts)
     await refreshSender(previous?.member_urn === accounts.chosen?.member_urn ? before : inboxVersion)
   }
@@ -411,7 +423,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       const sender = accounts.chosen
       if (!sender || sender.member_urn !== selected.member_urn) throw new Refusal("connection_required")
       const verify = guardSender(sender)
-      const [policy, rows] = await Promise.all([readPolicy(sender, client), listConversations(client, sender.member_urn)])
+      const [policy, rows] = await Promise.all([readPolicy(sender, client), listConversations(client, sender.member_urn, { start: verify })])
       if (!ready() || !queue.available) throw new Refusal("activity_conflict")
       verify()
       try {
@@ -426,9 +438,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     } finally { writing = false; state.busy = false; redraw() }
   }
   async function openThread(row: Conversation) {
-    const verify = inboxSender(row.sender_urn)
-    const thread = await readThread(api, row)
-    verify()
+    const guard = inboxSender(row.sender_urn)
+    const thread = await readThread(api, row, guard)
+    guard.start()
     clearSelection()
     state.selected = row
     state.thread = thread
@@ -439,10 +451,11 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const before = senderRevision
     if (!sender || sender.member_urn !== member) throw new Refusal("connection_required")
     const verify = guardSender(sender)
-    return () => {
+    function start() {
       verify()
       if (before !== senderRevision) throw new Refusal("connection_required")
     }
+    return { start, async beforeSend() { start(); await verifySender() } }
   }
   async function perform(action: Action, id?: string) {
     if (action === "reload") return reload()
@@ -475,7 +488,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     if (action === "settings") return system.OpenExternal(`${base}/app/settings?platform=linkedin&workspace_id=${encodeURIComponent(workspace)}`)
     if (action === "connect" && connect) return system.OpenExternal(connect)
     if (!disk && action === "sender" && id) {
-      choose(await readAccounts(id))
+      const accounts = await readAccounts(id)
+      if (!ready() || accounts.listing !== latestListing) return
+      choose(accounts)
       await Promise.all([policy(), inbox()])
       return
     }
@@ -490,7 +505,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       const sender = await verifySender()
       if (!ready() || !queue.available) return
       const check = state.tab === "Inbox" ? approvals.checkReplies : approvals.check
-      void check(sender.connection_id).catch(problem)
+      void check(sender).catch(problem)
       return
     }
     const card = state.cards.find(c => c.row_id === id)
@@ -525,7 +540,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       try {
         if (action === "reply") await approvals.send()
         else if (action === "sequence") {
-          const a = state.activations.find(a => String(a.revision) === id)
+          const a = state.activations.find(a => a.state === "new" && String(a.revision) === id)
           if (a) await approvals.activate(a)
         } else if (action === "batch") await approvals.enroll(state.cards.filter(c => c.state === "new"))
         else if (card) await approvals.enroll([card])
@@ -538,20 +553,20 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       return
     }
     if (action === "mark" && state.selected && (id === "done" || id === "waiting_on_us")) {
-      const verify = inboxSender(state.selected.sender_urn)
-      const row = await markConversation(api, state.selected, id)
-      verify()
+      const guard = inboxSender(state.selected.sender_urn)
+      const row = await markConversation(api, state.selected, id, guard)
+      guard.start()
       inboxVersion++
       state.conversations = state.conversations.map(c => conversationKey(c) === conversationKey(row) ? row : c)
       state.selected = row
       return
     }
     if (action === "refresh" && state.sender) {
-      const verify = inboxSender(state.sender.member_urn)
+      const guard = inboxSender(state.sender.member_urn)
       inboxVersion++
       state.thread = undefined
-      const result = await refreshInbox(api, state.sender)
-      verify()
+      const result = await refreshInbox(api, state.sender, guard)
+      guard.start()
       inboxVersion++
       state.conversations = result.conversations
       state.message = result.notice
@@ -559,8 +574,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       if (selected) {
         const next = state.conversations.find(c => conversationKey(c) === conversationKey(selected) && c.recipient_urn === selected.recipient_urn)
         if (!next) return clearSelection()
-        const thread = await readThread(api, next)
-        verify()
+        const thread = await readThread(api, next, guard)
+        guard.start()
         const anchor = thread.messages.at(-1)
         const name = conversationName(next)
         if (name !== replyAnchor?.name || !sameMessage(anchor, replyAnchor.message) ||

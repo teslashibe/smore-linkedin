@@ -2,7 +2,7 @@ import { applySequence, readSender, reconcileEnrollment, reconcileSequence, revi
 import { classifyRefusal, conversationName, dispatchReply, listConversations, pollReply, reviewReply, sameMessage } from "../inbox"
 import { Refusal } from "./contract"
 import type { Contract, Dispatch, Receipt } from "./types"
-import { lockActivation, lockReply, lockRows, pendingReply, record, releaseUnsent, settleRows, type Activation, type Card, type Edit, type QueueStore, type Reply, type Settle } from "./queue"
+import { activationFor, lockActivation, lockReply, lockRows, pendingReply, record, releaseUnsent, settleRows, type Activation, type Card, type Edit, type QueueStore, type Reply, type Settle } from "./queue"
 import { noPersonalMessage, policySummary, sequenceSummary, type Panel } from "./panel"
 
 export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof QueueStore>, random: () => string,
@@ -138,7 +138,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
 
   async function activate(card: Activation) {
     const { active, beforeSend } = approval(card.review.sender)
-    if (card.state !== "new" || store.value.activations.some(a => a.sender === card.sender && a.state === "checking")) throw updated()
+    if (card.state !== "new" || store.value.activations.some(a => a.state === "checking" && activationFor(a, card.review.sender))) throw updated()
     const review = await reviewSequence(api, card.sender, card.review)
     if (JSON.stringify(review) !== JSON.stringify(card.review)) throw updated()
     active(review.sender)
@@ -196,7 +196,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
 
   async function send() {
     const { selected, thread, sender } = panel
-    if (!selected || !thread || !sender || pendingReply(store.value, sender.connection_id, thread.conversation_urn)) throw updated()
+    if (!selected || !thread || !sender || pendingReply(store.value, sender.connection_id, thread.conversation_urn, sender.member_urn)) throw updated()
     const preview = reviewReply(sender, thread, panel.reply.Text())
     const { active, verify, beforeSend, enabled, eligible, start } = approval(sender, () =>
       thread === panel.thread && preview.body === panel.reply.Text() && selected === panel.selected)
@@ -208,7 +208,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     active()
     if (enabled) await verifyLearning()
     const available = await verify()
-    const inbox = await listConversations(api, sender.member_urn)
+    const inbox = await listConversations(api, sender.member_urn, { start })
     active()
     const args = optedIn && available && eligible() ? reviewReply(sender, thread, preview.body, true) : preview
     const latest = inbox.find(row => row.urn === args.conversation_urn && row.recipient_urn === selected.recipient_urn)
@@ -231,7 +231,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       await lock(key, q => {
         active()
         if (args.voice_confirmation && !eligible()) throw updated()
-        lockReply(q, key, args)
+        lockReply(q, key, args, sender.member_urn)
       })
       let receipt: Receipt
       try {
@@ -254,23 +254,24 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     panel.message = result.detail || (result.state === "sent" ? "Delivered." : "Checking delivery. No need to send again.")
   }
 
-  async function checkReplies(id: string) {
-    const pending = store.value.replies.filter(r => r.args.connection_id === id && r.receipt.receiptId &&
-      !["sent", "blocked"].includes(r.receipt.state))
+  async function checkReplies(sender: Sender) {
+    const pending = store.value.replies.filter(r => r.receipt.receiptId && !["sent", "blocked"].includes(r.receipt.state) &&
+      (r.sender_urn ? r.sender_urn === sender.member_urn : r.args.connection_id === sender.connection_id ||
+        (panel.thread?.sender_urn === sender.member_urn && r.args.conversation_urn === panel.thread.conversation_urn)))
     const results = await Promise.allSettled(pending.map(poll))
     for (const result of results) if (result.status === "rejected") throw result.reason
   }
 
   const checking = new Set<string>()
-  async function check(id: string) {
-    if (checking.has(id)) return
-    checking.add(id)
-    try { await reconcile(id) }
-    finally { checking.delete(id) }
+  async function check(sender: Sender) {
+    if (checking.has(sender.member_urn)) return
+    checking.add(sender.member_urn)
+    try { await reconcile(sender) }
+    finally { checking.delete(sender.member_urn) }
   }
-  async function checkActivation(a: Activation) {
+  async function checkActivation(a: Activation, sender = a.review.sender) {
     if (a.state !== "checking" || !a.request) return
-    const result = await reconcileSequence(api, a.request, a.review.sender, a.conflictRevision)
+    const result = await reconcileSequence(api, a.request, a.review.sender, a.conflictRevision, sender)
     await store.settle(q => {
       const entry = q.activations.find(row => row.key === a.key && row.state === "checking")
       if (!entry || entry.conflictRevision !== a.conflictRevision) return
@@ -278,15 +279,15 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       Object.assign(entry, result)
     })
   }
-  async function reconcile(id: string) {
+  async function reconcile(sender: Sender) {
     const { enrollments, cards, activations } = store.value
     const pending = new Set(cards.filter(c => c.state === "checking").map(c => c.key))
     for (const entry of enrollments) {
-      if (entry.request.connection_id !== id || !pending.has(entry.key)) continue
+      if (entry.request.connection_id !== sender.connection_id || !pending.has(entry.key)) continue
       const rows = await reconcileEnrollment(api, entry.request, entry.sender_urn)
       await store.settle(q => settleRows(q, entry.key, rows))
     }
-    for (const a of activations) if (a.sender === id) await checkActivation(a)
+    for (const a of activations) if (a.review.sender.member_urn === sender.member_urn) await checkActivation(a, sender)
   }
   return { enroll, activate, send, check, checkReplies }
 }
