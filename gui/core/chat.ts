@@ -17,7 +17,7 @@ interface Channel {
 }
 export interface Target {
   queue: ReturnType<typeof QueueStore>
-  saveICP(input: ICP): Promise<void>
+  saveICP(input: ICP, api: Contract, deadline: number): Promise<void>
   refreshCount(): Promise<number | undefined>
   sender(): (Sender & { confirmed_linkedin_sends_count?: number }) | undefined
   drafts: Map<string, PendingDraft>
@@ -162,7 +162,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
   let previewPerson = ""
   let disposed = false
 
-  async function handle(request: Call, live: () => boolean) {
+  async function handle(request: Call, live: () => boolean, deadline: number) {
     const { directory, sessionId, method, params } = request
     if (request.workspaceId !== workspaceId || !live() || !text(directory) || !/^ses_camp_team_(?:[\w-]+_)?ollie$/.test(sessionId)) {
       throw new Refusal("signed_out")
@@ -187,6 +187,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
     const local = await target(directory, sessionId, member)
     const check = () => {
       if (!live() || !member() || (local && !local.current()) || binding !== key) throw new Refusal("signed_out")
+      if (Date.now() >= deadline) throw new Refusal("offline")
     }
     check()
     if (fresh && local) local.drafts = new Map()
@@ -235,7 +236,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
     const id = args.connection_id
     if (name === "ollie_save_icp" && validICP(args)) {
       const { connection_id, icp, signals, sequence_preferences, threshold } = args
-      await local.saveICP({ connection_id, icp, signals, sequence_preferences, threshold })
+      await local.saveICP({ connection_id, icp, signals, sequence_preferences, threshold }, api, deadline)
       return { saved: true }
     }
     if (local.sender()?.connection_id !== id) throw new Refusal("connection_required")
@@ -304,7 +305,8 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
     request(id: string) {
       if (disposed || !current() || !text(id) || pending.has(id)) return false
       const generation = camp.Generation()
-      pending.set(id, { generation, expiry: task.delay(180, () => remove(id)) })
+      const deadline = Date.now() + 120000
+      pending.set(id, { generation, expiry: task.delay(120, () => remove(id)) })
       task.defer(async () => {
         const item = pending.get(id)
         const live = () => !disposed && current() && generation === camp.Generation() && !!item && pending.get(id) === item
@@ -312,7 +314,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
         try {
           const request = camp.Get()?.take(id)
           if (!request) throw new Refusal("signed_out")
-          const value = await handle(request, live)
+          const value = await handle(request, live, deadline)
           if (live()) item.answer = JSON.stringify({ ok: true, value })
         } catch (e) {
           if (live()) item.answer = JSON.stringify({ ok: false, error: e instanceof Refusal ? e.code : "invalid_request" })

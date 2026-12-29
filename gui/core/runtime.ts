@@ -66,9 +66,11 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const revision = auth.revision
   const workspace = auth.workspace
   const ready = () => current() && auth.phase === "ready" && auth.workspace === workspace && auth.revision === revision
-  const key = JSON.stringify([workspace, directory, location.id])
+  const identity = [workspace, directory, location.id]
+  const key = JSON.stringify(identity)
+  const legacy = auth.camp ? JSON.stringify([...identity, auth.camp.profile]) : undefined
   const validate = (value: Files[keyof Files], kind: keyof Files) => validFile(value, kind, citedSignal)
-  const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate) : undefined
+  const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate, legacy) : undefined
   const disk = member ?? (auth.camp ? undefined : Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate))
   const api: API = Contract(blueprint, Transport(auth, current))
   const settings = Settings(blueprint)
@@ -132,9 +134,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   }
   const approvals = Approvals(api, state, queue, () => system.RandomId(), ready, review)
   const base = origin(blueprint.developmentOrigin)
-  async function readAccounts(preferred = settings.channel.sender) {
-    const tools = new Set((await api.tools()).map(t => t.name))
-    const result = await api.call<Accounts>("smore_list_linkedin_connections", {})
+  async function readAccounts(preferred = settings.channel.sender, client = api) {
+    const tools = new Set((await client.tools()).map(t => t.name))
+    const result = await client.call<Accounts>("smore_list_linkedin_connections", {})
     if (!Array.isArray(result?.connections)) throw new Refusal("invalid_response")
     const senders: SenderChoice[] = []
     for (const row of result.connections) {
@@ -173,8 +175,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     redraw()
     return sender.confirmed_linkedin_sends_count
   }
-  async function readPolicy(sender: SenderChoice) {
-    const p = await api.call<Policy>("smore_get_linkedin_activity_policy", { connection_id: sender.connection_id })
+  async function readPolicy(sender: SenderChoice, client = api) {
+    const p = await client.call<Policy>("smore_get_linkedin_activity_policy", { connection_id: sender.connection_id })
     if (p?.connection_id !== sender.connection_id || p.sender_urn !== sender.member_urn || !Array.isArray(p.windows)) {
       throw new Refusal("invalid_response")
     }
@@ -225,7 +227,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
   }
   async function synchronize() {
-    choose(await readAccounts())
+    const previous = state.sender
+    const accounts = await readAccounts()
+    if (!ready() || writing || previous !== state.sender) return
+    choose(accounts)
     const sender = state.sender
     if (!sender) return
     const results = await Promise.allSettled([policy(), inbox(), approvals.check(sender.connection_id)])
@@ -251,7 +256,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     } catch (e) { problem(e) }
     finally { state.busy = false; redraw() }
   }
-  async function saveICP(input: ICP) {
+  async function saveICP(input: ICP, client: API, deadline: number) {
     if (state.busy || state.review || state.recording || !ready() || !member || !queue.available) throw new Refusal("activity_conflict")
     state.busy = true
     writing = true
@@ -259,13 +264,13 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     try {
       const selected = state.senders.find(s => s.connection_id === input.connection_id)
       if (!selected) throw new Refusal("connection_required")
-      const accounts = await readAccounts(input.connection_id)
+      const accounts = await readAccounts(input.connection_id, client)
       const sender = accounts.chosen
       if (!sender || sender.member_urn !== selected.member_urn) throw new Refusal("connection_required")
-      const [policy, rows] = await Promise.all([readPolicy(sender), listConversations(api, sender.member_urn)])
+      const [policy, rows] = await Promise.all([readPolicy(sender, client), listConversations(client, sender.member_urn)])
       if (!ready() || !queue.available) throw new Refusal("activity_conflict")
       try {
-        await member.saveTargeting({ ...settings, channel: { ...settings.channel, sender: sender.connection_id } }, input)
+        await member.saveTargeting({ ...settings, channel: { ...settings.channel, sender: sender.connection_id } }, input, deadline)
       } catch {
         state.message = "Couldn’t save targeting. Reload to check the latest sender and preferences."
         throw new Refusal("activity_conflict")

@@ -47,10 +47,24 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     ].join("\n\n")
     if (!await decide("Review & enroll", exact, `Enroll ${review.rows.length}`, consent(review.learning))) return
     active(id, review.sender.member_urn, learning)
-    const results = await submitEnrollment(api, review, keys(), (key, request) => store.update(q => {
+    const results = await submitEnrollment(api, review, keys(), async (key, request) => {
+      await store.update(q => {
+        active(id, review.sender.member_urn, learning)
+        lockRows(q, key, request, review.sender.member_urn)
+      })
+      if (learning !== canLearn()) {
+        await store.update(q => {
+          for (const card of q.cards) if (card.key === key) {
+            if (card.state !== "checking") throw updated()
+            card.state = "new"
+            delete card.key
+          }
+          q.enrollments = q.enrollments.filter(e => e.key !== key)
+        })
+        throw updated()
+      }
       active(id, review.sender.member_urn, learning)
-      lockRows(q, key, request, review.sender.member_urn)
-    }), (key, rows) => store.update(q => settleRows(q, key, rows)))
+    }, (key, rows) => store.update(q => settleRows(q, key, rows)))
     if (review.skipped.length) {
       const skip = new Set(review.skipped.map(c => c.row_id))
       await store.update(q => {
@@ -140,7 +154,18 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
         last.direction !== anchor.direction || last.sender_urn !== anchor.sender_urn || last.kind !== anchor.kind ||
         last.provenance === "invitation" || last.body !== anchor.body) throw new Refusal("conversation_changed")
     const key = keys()
-    await store.update(q => lockReply(q, key, args))
+    await store.update(q => {
+      active(sender.connection_id, sender.member_urn, learning)
+      lockReply(q, key, args)
+    })
+    if (learning !== canLearn()) {
+      await store.update(q => {
+        const reply = q.replies.find(r => r.key === key)
+        if (reply?.receipt.state !== "checking" || reply.receipt.receiptId) throw updated()
+        q.replies = q.replies.filter(r => r !== reply)
+      })
+      throw updated()
+    }
     active(sender.connection_id, sender.member_urn, learning)
     let result: Receipt
     try {

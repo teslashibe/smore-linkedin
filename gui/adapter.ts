@@ -630,6 +630,7 @@ export async function applySequence(api: Contract, review: SequenceReview, key: 
       case "activated":
       case "updated": return integer(account.revision) ? { state: "applied", detail: "This sequence is active." } : uncertainSequence()
       case "unchanged": return accountSequence(api, sender, defaults_revision).catch(uncertainSequence)
+      case "conflict": return { state: "blocked", restage: true, detail: "The account changed. Ask Ollie to prepare a new sequence review." }
       case "paused": return { state: "blocked", detail: "S’more saved the sequence and kept this account paused." }
       case "not_found": return { state: "blocked", detail: "Reconnect this LinkedIn sender in S’more." }
       case "needs_authority": return { state: "blocked", detail: "You need approval access for this sender." }

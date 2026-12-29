@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { execFileSync, spawnSync } from "node:child_process"
-import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { blueprint } from "../gui/blueprint.ts"
@@ -289,7 +289,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     Sessions: { Get: () => member, Routed: () => routed, RoutedChanged: { Connect(fn: () => void) { changed = fn } } },
     Layout: { PanelState: () => "visible", TogglePanel: (id: string) => toggles.push(id) },
     Server: { IsLocal: () => true },
-    Process: python,
+    Process: { ...python },
     Workspace: { StatAsync: async () => ({ exists: false }), WriteFileAsync() { throw new Error("Unexpected foreground save") } },
     Secrets: {
       Available: () => true,
@@ -364,7 +364,8 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     sent: (name: string) => calls.filter(c => c.json.params.name === name).map(c => c.json.params.arguments) }
 }
 
-async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>, limited = false) {
+async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>, limited = false,
+    queueSessions: (f: Desktop) => string[] = f => [f.session]) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "ollie-window-")))
   const previous = Object.getOwnPropertyDescriptor(globalThis, "task")
   Object.defineProperty(globalThis, "task", { configurable: true, value: {
@@ -394,7 +395,7 @@ async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>,
       const file = read(f.path(kind))
       assert.ok(!file.includes(f.access))
       assert.ok(!file.includes(f.refresh))
-      assert.deepEqual(Object.keys(JSON.parse(file).sessions), [f.session])
+      assert.deepEqual(Object.keys(JSON.parse(file).sessions), kind === "queue" ? queueSessions(f) : [f.session])
     }
   } finally {
     f.dispose()
@@ -974,6 +975,149 @@ test("disconnect cancels an open approval even if the same Camp session immediat
   assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
 }))
 
+const oldSession = (f: Desktop, profile = f.profile) => JSON.stringify([...JSON.parse(f.session), profile])
+
+test("reconnecting checks the same profile’s older approvals without exposing another profile or copying private replies", () => windowTest(async f => {
+  const tool = "smore_submit_linkedin_message"
+  f.route(false)
+  await reviewSam(f)
+  await f.press("confirm")
+  const [unanswered] = f.queue().replies
+  const queued = { key: "stored", args: { ...unanswered.args, conversation_urn: "older-thread" },
+    receipt: { state: "queued", receiptId: "older-reply", runId: "older-run" } }
+  const foreign = { ...blank(), replies: [{ ...queued, key: "foreign", args: { ...unanswered.args, body: "Another profile" },
+    receipt: { ...queued.receipt, receiptId: "foreign-reply" } }] }
+  const sessions = { [f.session]: blank(), [oldSession(f)]: { ...blank(), replies: [unanswered, queued] },
+    [oldSession(f, "foreign")]: foreign }
+  writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions }))
+  f.responses.smore_get_linkedin_reply = ({ reply_id }) => ({ reply_id, run_id: "older-run", conversation_urn: "older-thread",
+    expected_inbound_urn: unanswered.args.expected_inbound_urn, delivery: "sent" })
+  for (let i = 0; i < 2; i++) {
+    f.peer().disconnect()
+    assert.ok((await f.turn()).ok)
+    await f.press("tab", "Inbox")
+    await f.press(JSON.stringify([f.sender.member_urn, unanswered.args.conversation_urn, ""]))
+    assert.doesNotMatch(f.words(), /Another profile/)
+    if (f.tree().some(w => w.key === "reply:input")) {
+      f.control("reply:input").editor!.SetText(unanswered.args.body)
+      await f.press("reply")
+      await f.press("confirm")
+    }
+    assert.equal(f.sent(tool).length, 1)
+    assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+    assert.match(f.words(), /Checking delivery/)
+    assert.ok(f.words().includes(unanswered.args.body))
+    assert.deepEqual(f.sent("smore_get_linkedin_reply"), [{ reply_id: "older-reply" }])
+    assert.equal((await stageSam(f)).value.staged, i === 0 ? 1 : 0)
+    const saved = JSON.parse(read(f.path("queue"))).sessions
+    assert.deepEqual(saved[f.session].replies, [])
+    assert.deepEqual(saved[oldSession(f, "foreign")], foreign)
+    assert.deepEqual(saved[oldSession(f)].replies[0], unanswered)
+    assert.equal(saved[oldSession(f)].replies[1].receipt.state, "sent")
+  }
+}, false, f => [f.session, oldSession(f), oldSession(f, "foreign")]))
+
+test("the legacy queue can be the only saved copy of an unresolved reply", () => windowTest(async f => {
+  const args = { connection_id: f.sender.connection_id, conversation_urn: "urn:li:conversation:sam",
+    expected_inbound_urn: "incoming", body: "Pending from the same profile" }
+  const legacy = { ...blank(), replies: [{ key: "older-key", args, receipt: { state: "checking" } }] }
+  const original = JSON.stringify({ version: 1, sessions: { [oldSession(f)]: legacy } })
+  writeFileSync(f.path("queue"), original)
+  f.peer().disconnect()
+  assert.ok((await f.turn()).ok)
+  await f.press("tab", "Inbox")
+  await f.press(JSON.stringify([f.sender.member_urn, args.conversation_urn, ""]))
+  assert.match(f.words(), /Checking delivery/)
+  assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+  assert.equal(read(f.path("queue")), original)
+}, false, f => [oldSession(f)]))
+
+for (const action of ["reply", "enrollment"]) {
+  test(`loss of the learning count during ${action} persistence permits a new review only before dispatch`, () => windowTest(async f => {
+    const tool = action === "reply" ? "smore_submit_linkedin_message" : "smore_append_linkedin_campaign"
+    const receipt = { draft_id: "pending" }
+    f.sender.confirmed_linkedin_sends_count = 100
+    await f.press("tick")
+    await f.press("tab", "Settings")
+    await f.press("learning")
+    f.responses.smore_draft_linkedin_message = () => ({ ...receipt, type: "invite", platform: "linkedin", state: "queued", poll_after_s: 125 })
+    const input = { type: "invite", source_text: "Hello Sam", idempotency_key: "draft-pending" }
+    assert.equal((await f.turn("smore_draft_linkedin_message", input)).value.state, "queued")
+    if (action === "reply") await reviewSam(f)
+    else {
+      await f.press("tab", "Outreach")
+      assert.equal((await stageSam(f)).value.staged, 1)
+      await f.press("batch")
+    }
+    let resume!: () => void
+    const paused = new Promise<void>(resolve => { resume = resolve })
+    const service = f.ctx.GetService("Process")
+    const run = service.RunAsync
+    Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+      const result = await run(spec)
+      if (JSON.parse(spec.stdin!).updates?.[0]?.name === "queue") await paused
+      return result
+    } })
+    await f.press("confirm")
+    const prior = action === "reply" ? f.queue().replies[0] : f.queue().enrollments[0]
+    assert.match(JSON.stringify(prior), /voice_confirmation/)
+    const { confirmed_linkedin_sends_count: _, ...sender } = f.sender
+    f.responses.smore_list_linkedin_connections = () => ({ connections: [sender] })
+    const now = Date.now
+    Date.now = () => now() + 126000
+    try { assert.equal((await f.turn("ollie_check_draft", receipt)).error, "account_forbidden") }
+    finally { Date.now = now; resume() }
+    await flush()
+    assert.deepEqual(f.sent(tool), [])
+    assert.deepEqual(f.sent("smore_get_linkedin_reply"), [])
+    assert.doesNotMatch(JSON.stringify(f.queue()), /voice_confirmation|signal_context/)
+    f.peer().disconnect()
+    assert.ok((await f.turn()).ok)
+    await f.press("tick")
+    if (action === "reply") await reviewSam(f)
+    else await f.press("batch")
+    assert.match(f.words(), /Learning is off/)
+    assert.deepEqual(f.sent(tool), [])
+    await f.press("confirm")
+    assert.equal(f.sent(tool).length, 1)
+    assert.notEqual(f.sent(tool)[0].idempotency_key, prior.key)
+    assert.doesNotMatch(JSON.stringify(f.sent(tool)), /voice_confirmation|signal_context/)
+    await f.press("reload")
+    await f.press("tick")
+    assert.equal(f.sent(tool).length, 1)
+    assert.equal(action === "reply" ? f.queue().replies[0].receipt.state : f.queue().cards[0].state, "checking")
+  }))
+}
+
+test("a confirmed per-account conflict needs fresh sequence previews and another explicit approval", () => windowTest(async f => {
+  const tool = "smore_apply_linkedin_automation"
+  const account_id = f.sender.connection_id
+  const stage = () => f.turn("ollie_stage_sequence", { connection_id: account_id, defaults_revision: 8 })
+  assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
+  assert.ok((await stage()).ok)
+  const apply = f.responses[tool]
+  f.responses[tool] = () => ({ defaults_revision: 8, results: [{ account_id, sender_urn: f.sender.member_urn, result: "conflict" }] })
+  await f.press("sequence:8")
+  await f.press("confirm")
+  const refused = f.queue().activations[0]
+  assert.equal(refused.state, "blocked")
+  assert.equal(refused.restage, true)
+  f.responses[tool] = apply
+  await f.press("reload")
+  await f.press("tick")
+  const previews = f.sent("smore_preview_linkedin_template").length
+  assert.ok((await stage()).ok)
+  assert.equal(f.sent("smore_preview_linkedin_template").length, previews + f.defaults.steps.length)
+  await f.press("sequence:8")
+  await f.press("cancel")
+  assert.equal(f.sent(tool).length, 1)
+  await f.press("sequence:8")
+  await f.press("confirm")
+  assert.equal(f.sent(tool).length, 2)
+  assert.notEqual(f.queue().activations[0].key, refused.key)
+  assert.equal(f.queue().activations[0].state, "applied")
+}))
+
 for (const code of ["revision_conflict", "rate_limited"]) {
   test(`a definite ${code} permits a fresh sequence review without repeating the apply`, () => windowTest(async f => {
     const tool = "smore_apply_linkedin_automation"
@@ -1150,6 +1294,163 @@ async function targetingChange(f: Desktop) {
   assert.ok((await f.turn(tool, first)).value.saved)
   return { tool, other, next: { ...first, connection_id: other.connection_id, icp: "Engineers" } }
 }
+
+test("an older hourly sender read cannot change a newly saved targeting choice", () => windowTest(async f => {
+  const { tool, other, next } = await targetingChange(f)
+  let hourly!: () => Promise<void>
+  Object.assign(task, { delay: (seconds: number, fn: () => Promise<void>) => {
+    if (seconds === 3600) hourly = fn
+    return { cancel() {} }
+  } })
+  await f.press("tab", "Settings")
+  await f.press("cadence")
+  const readAccounts = f.responses.smore_list_linkedin_connections
+  let release!: () => void
+  f.responses.smore_list_linkedin_connections = () => new Promise(resolve => {
+    release = () => resolve(readAccounts({}))
+  })
+  const check = hourly()
+  await flush()
+  assert.equal(typeof release, "function")
+  f.responses.smore_list_linkedin_connections = readAccounts
+  assert.ok((await f.turn(tool, next)).value.saved)
+  release()
+  await check
+  await f.press("cadence")
+  assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].channel.sender, other.connection_id)
+  assert.deepEqual(JSON.parse(read(f.path("icp"))).sessions[f.session], next)
+  assert.ok(f.words().includes(other.member_urn))
+}))
+
+test("an inbox page arriving after the Camp relay deadline cannot save targeting", () => windowTest(async f => {
+  const { tool, next } = await targetingChange(f)
+  const previous = [read(f.path("settings")), read(f.path("icp"))]
+  const now = Date.now
+  let elapsed = 0
+  Date.now = () => now() + elapsed
+  f.responses.smore_list_linkedin_conversations = ({ cursor }) => {
+    if (!cursor) return { items: [], next_cursor: "slow" }
+    elapsed = 121000
+    return { items: [] }
+  }
+  try {
+    assert.equal((await f.turn(tool, next)).ok, false)
+    assert.equal(f.sent("smore_list_linkedin_conversations").at(-1)?.cursor, "slow")
+  } finally { Date.now = now }
+  assert.deepEqual([read(f.path("settings")), read(f.path("icp"))], previous)
+  await f.press("tab", "Settings")
+  assert.ok(f.words().includes(f.sender.member_urn))
+  f.responses.smore_list_linkedin_conversations = () => ({ items: [] })
+  assert.ok((await f.turn(tool, next)).value.saved)
+}))
+
+for (const point of [1, 2, 3]) for (const exit of [false, true]) {
+  test(`targeting recovers from ${exit ? "process exit" : "I/O failure"} at replacement ${point}`, () => windowTest(async f => {
+    const { tool, other, next } = await targetingChange(f)
+    const service = f.ctx.GetService("Process")
+    const run = service.RunAsync
+    const inject = `
+import os
+replace = os.replace
+calls = 0
+def interrupt(*args, **kwargs):
+    global calls
+    calls += 1
+    if calls == ${point}:
+        print("interrupted", flush=True)
+        ${exit ? "os._exit(23)" : "raise OSError()"}
+    return replace(*args, **kwargs)
+os.replace = interrupt
+`
+    let interrupted = false
+    Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+      const args = [...spec.args!]
+      args[args.length - 1] = inject + args.at(-1)
+      const result = await run({ ...spec, args })
+      interrupted ||= result.stdout.includes("interrupted")
+      return result
+    } })
+    const result = await f.turn(tool, next)
+    if (point === 3) assert.deepEqual(result, { ok: true, value: { saved: true } })
+    else assert.equal(result.error, "activity_conflict")
+    assert.ok(interrupted)
+    Object.assign(service, { RunAsync: run })
+    f.peer().disconnect()
+    assert.ok((await f.turn()).ok)
+    await f.press("tab", "Settings")
+    const icp = JSON.parse(read(f.path("icp"))).sessions[f.session]
+    const saved = JSON.parse(read(f.path("settings"))).sessions[f.session]
+    assert.equal(saved.channel.sender, icp.connection_id)
+    assert.equal(icp.icp, point === 3 ? next.icp : "Designers")
+    assert.ok(f.words().includes(point === 3 ? other.member_urn : f.sender.member_urn))
+    assert.equal(JSON.parse(read(f.path("settings"))).targeting, undefined)
+    assert.deepEqual(readdirSync(join(JSON.parse(f.session)[1], ".opencode")).filter(name => name.includes(".pending-")), [])
+    assert.ok((await f.turn(tool, next)).value.saved)
+    assert.ok(f.words().includes(other.member_urn))
+    assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].channel.sender, other.connection_id)
+    assert.deepEqual(JSON.parse(read(f.path("icp"))).sessions[f.session], next)
+  }))
+}
+
+test("the member folder refuses a mixed targeting read across a concurrent save", () => windowTest(async f => {
+  const { tool, next } = await targetingChange(f)
+  const [_, directory] = JSON.parse(f.session)
+  const open = () => OllieFolder(python, directory, f.session, () => true, (v, k) => validFile(v, k, citedSignal))
+  const first = open()
+  const settings = JSON.parse(read(f.path("settings"))).sessions[f.session]
+  assert.deepEqual(await first.read("settings", settings), settings)
+  assert.ok((await f.turn(tool, next)).value.saved)
+  await assert.rejects(first.read("icp", null))
+  const fresh = open()
+  assert.equal((await fresh.read("settings", settings)).channel.sender, next.connection_id)
+  assert.deepEqual(await fresh.read("icp", null), next)
+}))
+
+test("an interrupted targeting change with an unrelated ICP version blocks use until the pair is verified", () => windowTest(async f => {
+  const { next } = await targetingChange(f)
+  const before = read(f.path("settings"))
+  const data = JSON.parse(before)
+  data.targeting = { session: f.session, before: "a".repeat(64), after: "b".repeat(64), value: data.sessions[f.session] }
+  writeFileSync(f.path("settings"), JSON.stringify(data))
+  await f.press("tab", "Settings")
+  assert.equal((await f.turn("ollie_save_icp", next)).error, "activity_conflict")
+  assert.match(f.words(), /Reload to check the latest sender/)
+  await f.press("reload")
+  assert.match(f.words(), /Couldn’t verify saved approvals/)
+  assert.equal((await f.turn("ollie_save_icp", next)).ok, false)
+  assert.equal(read(f.path("settings")), JSON.stringify(data))
+  assert.equal(JSON.parse(read(f.path("icp"))).sessions[f.session].icp, "Designers")
+  writeFileSync(f.path("settings"), before)
+  await f.press("reload")
+  assert.ok((await f.turn("ollie_save_icp", next)).value.saved)
+  assert.deepEqual(JSON.parse(read(f.path("icp"))).sessions[f.session], next)
+}))
+
+test("a targeting save that expires behind a queued write leaves both versions intact", () => windowTest(async f => {
+  const { next } = await targetingChange(f)
+  const [_, directory] = JSON.parse(f.session)
+  const before = [read(f.path("settings")), read(f.path("icp"))]
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const process = { ...python, async RunAsync(spec: ProcessSpec) {
+    if (JSON.parse(spec.stdin!).updates) await held
+    return python.RunAsync(spec)
+  } }
+  const file = OllieFolder(process, directory, f.session, () => true, (v, k) => validFile(v, k, citedSignal))
+  const settings = await file.read("settings", JSON.parse(before[0]).sessions[f.session])
+  await file.read("icp", null)
+  await file.read("queue", blank())
+  const write = file.write("queue", blank())
+  const now = Date.now
+  const request = file.saveTargeting({ ...settings, channel: { ...settings.channel, sender: next.connection_id } }, next, now() + 120000)
+  Date.now = () => now() + 121000
+  try {
+    release()
+    await write
+    await assert.rejects(request, /expired/)
+  } finally { Date.now = now }
+  assert.deepEqual([read(f.path("settings")), read(f.path("icp"))], before)
+}))
 
 for (const name of ["icp", "settings"]) {
   test(`another window changing ${name} stops a targeting save before either file changes`, () => windowTest(async f => {

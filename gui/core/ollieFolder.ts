@@ -1,7 +1,7 @@
 import type { Files } from "./queue"
 
 const script = String.raw`
-import fcntl, hashlib, json, os, secrets, stat, sys
+import fcntl, hashlib, json, os, secrets, stat, sys, time
 
 os.umask(0o077)
 spec = json.load(sys.stdin)
@@ -39,7 +39,87 @@ def load(file):
 def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else ""
 
+def check_folder():
+    if not os.path.samestat(os.stat(os.path.join(root, ".opencode"), follow_symlinks=False), os.fstat(folder)):
+        sys.exit(1)
+
+def check_deadline():
+    if "deadline" in spec and time.time() * 1000 >= spec["deadline"]:
+        sys.exit(1)
+
+def stage(file, text):
+    temp = "." + file + ".pending-" + secrets.token_hex(16)
+    with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder), "wb") as stream:
+        try:
+            stream.write(text.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        except OSError:
+            os.unlink(temp, dir_fd=folder)
+            raise
+    return temp
+
+def publish(temp, file):
+    check_folder()
+    os.replace(temp, file, src_dir_fd=folder, dst_dir_fd=folder)
+    os.fsync(folder)
+
+settings = path("settings")
+icp = path("icp")
+
+def recover():
+    before = load(settings)
+    if before is None:
+        return
+    data = json.loads(before)
+    if "targeting" not in data:
+        return
+    pending = data.pop("targeting")
+    actual = digest(load(icp))
+    if actual == pending["after"]:
+        data["sessions"][pending["session"]] = pending["value"]
+    elif actual != pending["before"]:
+        sys.exit(1)
+    temp = stage(settings, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    try:
+        publish(temp, settings)
+    finally:
+        discard(temp)
+
+def discard(temp):
+    try:
+        os.unlink(temp, dir_fd=folder)
+    except FileNotFoundError:
+        pass
+
+check_folder()
+check_deadline()
+if spec.get("verify"):
+    recover()
+    versions = {}
+    for update in spec["verify"]:
+        actual = load(path(update["name"]))
+        if actual != update["write"]:
+            sys.exit(1)
+        versions[update["name"]] = digest(actual)
+    print(json.dumps(dict(versions=versions)))
+    sys.exit(0)
 if "updates" not in spec:
+    if spec["name"] == "settings" and spec["offset"] == 0:
+        prefixes = tuple("." + file + ".pending-" for file in (settings, icp, path("queue")))
+        for temp in os.listdir(folder):
+            if not temp.startswith(prefixes):
+                continue
+            token = temp.rsplit("-", 1)[-1]
+            if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token) or temp[:-32] not in prefixes:
+                continue
+            info = os.stat(temp, dir_fd=folder, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1:
+                discard(temp)
+    if spec["name"] in ("settings", "icp"):
+        recover()
+    if "settingsVersion" in spec and digest(load(settings)) != spec["settingsVersion"]:
+        sys.exit(1)
     before = load(path(spec["name"]))
     version = digest(before)
     if spec.get("version", version) != version:
@@ -52,6 +132,7 @@ if "updates" not in spec:
 versions = {}
 originals = {}
 staged = {}
+prepared = None
 try:
     for update in spec["updates"]:
         name = update["name"]
@@ -60,31 +141,33 @@ try:
         if file in originals or digest(before) != update["version"]:
             sys.exit(1)
         originals[file] = before
-        temp = "." + file + "." + secrets.token_hex(16)
-        with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder), "wb") as stream:
-            staged[file] = temp
-            stream.write(update["write"].encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
+        if before != update["write"]:
+            staged[file] = stage(file, update["write"])
         versions[name] = digest(update["write"])
+    if settings in staged and icp in staged:
+        data = json.loads(originals[settings]) if originals[settings] is not None else dict(version=1, sessions={})
+        session = spec["session"]
+        value = json.loads(load(staged[settings]))["sessions"][session]
+        data["targeting"] = dict(before=digest(originals[icp]), after=versions["icp"], session=session, value=value)
+        prepared = stage(settings, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     if any(load(file) != before for file, before in originals.items()):
         sys.exit(1)
-    if not os.path.samestat(os.stat(os.path.join(root, ".opencode"), follow_symlinks=False), os.fstat(folder)):
-        sys.exit(1)
-    for file, temp in staged.items():
-        os.replace(temp, file, src_dir_fd=folder, dst_dir_fd=folder)
-    os.fsync(folder)
+    check_deadline()
+    if prepared:
+        publish(prepared, settings)
+        check_deadline()
+    for file in (icp, settings, path("queue")):
+        if file in staged:
+            publish(staged[file], file)
 finally:
-    for temp in staged.values():
-        try:
-            os.unlink(temp, dir_fd=folder)
-        except FileNotFoundError:
-            pass
+    for temp in [*staged.values(), prepared]:
+        if temp:
+            discard(temp)
 print(json.dumps(dict(versions=versions)))
 `
 
 export function OllieFolder(process: ProcessService, directory: string, session: string, current: () => boolean,
-    validate: (value: Files[keyof Files], kind: keyof Files) => boolean) {
+    validate: (value: Files[keyof Files], kind: keyof Files) => boolean, legacy?: string) {
   const saved = new Map<keyof Files, { version: string; sessions: Record<string, unknown> }>()
   let identity: string[] | undefined
   let writing = Promise.resolve()
@@ -107,7 +190,8 @@ export function OllieFolder(process: ProcessService, directory: string, session:
     let offset = 0
     const parts: string[] = []
     for (;;) {
-      const data = await access({ name, offset, version })
+      const settingsVersion = name === "icp" ? saved.get("settings")?.version : undefined
+      const data = await access({ name, offset, version, settingsVersion })
       if (typeof data.version !== "string" || !/^(?:[0-9a-f]{64})?$/.test(data.version)) throw new Error("Invalid saved data")
       const id = data.identity
       if (!Array.isArray(id) || id.length !== 4 || (identity && JSON.stringify(identity) !== JSON.stringify(id)) ||
@@ -123,16 +207,19 @@ export function OllieFolder(process: ProcessService, directory: string, session:
     if (data?.version !== 1 || !data.sessions || typeof data.sessions !== "object" || Array.isArray(data.sessions)) {
       throw new Error("Invalid saved data")
     }
-    if (!Object.hasOwn(data.sessions, session)) {
-      saved.set(name, { version, sessions: data.sessions })
-      return fallback
+    const present = Object.hasOwn(data.sessions, session)
+    let value = present ? data.sessions[session] : fallback
+    if (present && !validate(value, name)) throw new Error("Invalid saved data")
+    if (name === "queue" && legacy && Object.hasOwn(data.sessions, legacy)) {
+      const prior = data.sessions[legacy]
+      if (!validate(prior, name)) throw new Error("Invalid saved data")
+      value = { ...value, replies: [...value.replies, ...prior.replies] }
+      if (!validate(value, name)) throw new Error("Invalid saved data")
     }
-    const value = data.sessions[session]
-    if (!validate(value, name)) throw new Error("Invalid saved data")
     saved.set(name, { version, sessions: data.sessions })
     return value
   }
-  function commit(entries: [keyof Files, Files[keyof Files]][]) {
+  function commit(entries: [keyof Files, Files[keyof Files]][], deadline?: number) {
     const copies: typeof entries = JSON.parse(JSON.stringify(entries))
     const result = writing.then(async () => {
       const next = new Map<keyof Files, Record<string, unknown>>()
@@ -140,10 +227,23 @@ export function OllieFolder(process: ProcessService, directory: string, session:
         const before = saved.get(name)
         if (!identity || !before || !validate(copy, name)) throw new Error("Invalid saved data")
         const sessions = { ...before.sessions, [session]: copy }
+        if (name === "queue" && legacy && Object.hasOwn(before.sessions, legacy)) {
+          const prior = before.sessions[legacy] as Files["queue"]
+          const queue = copy as Files["queue"]
+          const keys = new Set(prior.replies.map(r => r.key))
+          const replies = queue.replies.filter(r => keys.has(r.key))
+          if (replies.length !== keys.size) throw new Error("Invalid saved data")
+          sessions[legacy] = { ...prior, replies }
+          sessions[session] = { ...queue, replies: queue.replies.filter(r => !keys.has(r.key)) }
+        }
         next.set(name, sessions)
         return { name, version: before.version, write: JSON.stringify({ version: 1, sessions }) }
       })
-      const { versions } = await access({ updates })
+      if (deadline !== undefined && Date.now() >= deadline) throw new Error("Targeting request expired")
+      const { versions } = await access({ updates, session, deadline }).catch(error => {
+        if (deadline === undefined || !current() || Date.now() >= deadline) throw error
+        return access({ verify: updates, deadline })
+      })
       for (const name of next.keys()) {
         if (typeof versions?.[name] !== "string" || !/^[0-9a-f]{64}$/.test(versions[name])) throw new Error("Invalid saved data")
       }
@@ -155,8 +255,8 @@ export function OllieFolder(process: ProcessService, directory: string, session:
   function write<K extends keyof Files>(name: K, value: Files[K]) {
     return commit([[name, value]])
   }
-  function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>) {
-    return commit([["settings", settings], ["icp", icp]])
+  function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>, deadline: number) {
+    return commit([["settings", settings], ["icp", icp]], deadline - 1000)
   }
   return { read, write, saveTargeting }
 }

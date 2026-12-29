@@ -581,7 +581,7 @@ test("sequence uncertainty reconciles only the selected account’s active inher
 })
 
 test("per-account refusals, pauses and foreign apply responses never appear as an activation", async () => {
-  for (const result of ["kept_exceptions", "needs_monitoring_policy", "paused", "unchanged", "activated"]) {
+  for (const result of ["kept_exceptions", "needs_monitoring_policy", "needs_authority", "paused", "unchanged", "activated"]) {
     const f = fixture()
     f.account.status = "paused"
     const account_id = result === "activated" ? "another" : connection_id
@@ -589,6 +589,21 @@ test("per-account refusals, pauses and foreign apply responses never appear as a
     const review = await reviewSequence(f.api, connection_id, sequence())
     const answer = await applySequence(f.api, review, "apply", f.persist)
     assert.equal(answer.state, result === "activated" ? "checking" : "blocked")
+    assert.equal(answer.restage, undefined)
+  }
+})
+
+test("a conflict with a mismatched account, sender, revision or result count stays uncertain", async () => {
+  const conflict = { account_id: connection_id, sender_urn, result: "conflict" }
+  for (const change of [{ defaults_revision: 5 }, { results: [conflict, conflict] },
+    { results: [{ ...conflict, account_id: "another" }] }, { results: [{ ...conflict, sender_urn: "another" }] }]) {
+    const f = fixture()
+    f.tools.smore_apply_linkedin_automation = () => ({ defaults_revision: 6, results: [conflict], ...change })
+    const review = await reviewSequence(f.api, connection_id, sequence())
+    const answer = await applySequence(f.api, review, "apply", f.persist)
+    assert.equal(answer.state, "checking")
+    assert.equal(answer.restage, undefined)
+    assert.equal(f.writes.length, 1)
   }
 })
 
