@@ -68,8 +68,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const ready = () => current() && auth.phase === "ready" && auth.workspace === workspace && auth.revision === revision
   const key = JSON.stringify([workspace, directory, location.id])
   const validate = (value: Files[keyof Files], kind: keyof Files) => validFile(value, kind, citedSignal)
-  const disk = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate) :
-    auth.camp ? undefined : Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate)
+  const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate) : undefined
+  const disk = member ?? (auth.camp ? undefined : Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate))
   const api: API = Contract(blueprint, Transport(auth, current))
   const settings = Settings(blueprint)
   const state: Panel = {
@@ -252,7 +252,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     finally { state.busy = false; redraw() }
   }
   async function saveICP(input: ICP) {
-    if (state.busy || state.review || state.recording || !ready() || !disk || !queue.available) throw new Refusal("activity_conflict")
+    if (state.busy || state.review || state.recording || !ready() || !member || !queue.available) throw new Refusal("activity_conflict")
     state.busy = true
     writing = true
     redraw()
@@ -264,8 +264,12 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       if (!sender || sender.member_urn !== selected.member_urn) throw new Refusal("connection_required")
       const [policy, rows] = await Promise.all([readPolicy(sender), listConversations(api, sender.member_urn)])
       if (!ready() || !queue.available) throw new Refusal("activity_conflict")
-      await disk.write("settings", { ...settings, channel: { ...settings.channel, sender: sender.connection_id } })
-      await disk.write("icp", input)
+      try {
+        await member.saveTargeting({ ...settings, channel: { ...settings.channel, sender: sender.connection_id } }, input)
+      } catch {
+        state.message = "Couldn’t save targeting. Reload to check the latest sender and preferences."
+        throw new Refusal("activity_conflict")
+      }
       choose(accounts)
       state.policy = policy
       displayInbox(rows)

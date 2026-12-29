@@ -1139,17 +1139,44 @@ test("a conversation_changed refusal allows a new review after rebind and refres
   assert.deepEqual(f.queue().replies.map(r => r.receipt.state), ["checking", "blocked"])
 }))
 
+async function targetingChange(f: Desktop) {
+  const tool = "ollie_save_icp"
+  const first = { connection_id: f.sender.connection_id, icp: "Designers", signals: ["hiring"], sequence_preferences: "Short" }
+  const other = { ...f.sender, connection_id: "another", member_urn: "urn:li:fsd_profile:another" }
+  f.responses.smore_list_linkedin_connections = () => ({ connections: [f.sender, other] })
+  f.responses.smore_get_linkedin_activity_policy = ({ connection_id }) => ({ ...f.policy, connection_id,
+    sender_urn: connection_id === other.connection_id ? other.member_urn : f.sender.member_urn })
+  f.responses.smore_list_linkedin_conversations = () => ({ items: [] })
+  assert.ok((await f.turn(tool, first)).value.saved)
+  return { tool, other, next: { ...first, connection_id: other.connection_id, icp: "Engineers" } }
+}
+
+for (const name of ["icp", "settings"]) {
+  test(`another window changing ${name} stops a targeting save before either file changes`, () => windowTest(async f => {
+    const { tool, other, next } = await targetingChange(f)
+    await f.press("tab", "Settings")
+    const changed = JSON.parse(read(f.path(name)))
+    if (name === "icp") changed.sessions[f.session].icp = "Recruiters"
+    else changed.sessions[f.session].learningThreshold = 204
+    writeFileSync(f.path(name), JSON.stringify(changed))
+    const target = read(f.path("icp")), settings = read(f.path("settings"))
+    assert.equal((await f.turn(tool, next)).error, "activity_conflict")
+    assert.equal(read(f.path("icp")), target)
+    assert.equal(read(f.path("settings")), settings)
+    assert.ok(f.words().includes(f.sender.member_urn))
+    assert.match(f.words(), /Reload to check the latest sender/)
+    await f.press("reload")
+    assert.ok((await f.turn(tool, next)).value.saved)
+    assert.deepEqual(JSON.parse(read(f.path("icp"))).sessions[f.session], next)
+    const saved = JSON.parse(read(f.path("settings"))).sessions[f.session]
+    assert.equal(saved.channel.sender, other.connection_id)
+    assert.equal(saved.learningThreshold, name === "settings" ? 204 : 100)
+  }))
+}
+
 for (const readTool of ["smore_get_linkedin_activity_policy", "smore_list_linkedin_conversations"]) {
   test(`a failed ${readTool} keeps the last acknowledged targeting and sender`, () => windowTest(async f => {
-    const tool = "ollie_save_icp"
-    const first = { connection_id: f.sender.connection_id, icp: "Designers", signals: ["hiring"], sequence_preferences: "Short" }
-    const other = { ...f.sender, connection_id: "another", member_urn: "urn:li:fsd_profile:another" }
-    f.responses.smore_list_linkedin_connections = () => ({ connections: [f.sender, other] })
-    f.responses.smore_get_linkedin_activity_policy = ({ connection_id }) => ({ ...f.policy, connection_id,
-      sender_urn: connection_id === other.connection_id ? other.member_urn : f.sender.member_urn })
-    f.responses.smore_list_linkedin_conversations = () => ({ items: [] })
-    assert.ok((await f.turn(tool, first)).value.saved)
-    const next = { ...first, connection_id: other.connection_id, icp: "Engineers" }
+    const { tool, other, next } = await targetingChange(f)
     const target = read(f.path("icp")), settings = read(f.path("settings"))
     f.refusals.set(readTool, "rate_limited")
     assert.equal((await f.turn(tool, next)).ok, false)
