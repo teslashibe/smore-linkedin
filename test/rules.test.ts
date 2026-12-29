@@ -1,0 +1,1113 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { execFileSync, spawnSync } from "node:child_process"
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { tmpdir } from "node:os"
+import { blueprint } from "../gui/blueprint.ts"
+import { citedSignal } from "../gui/adapter.ts"
+import { OllieFolder } from "../gui/core/ollieFolder.ts"
+import { blank, validFile, type Queue } from "../gui/core/queue.ts"
+import { chatTools } from "../gui/core/evidence.ts"
+
+const checkout = resolve(import.meta.dirname, "..")
+const read = (file: string) => readFileSync(file, "utf8")
+const python = { async RunAsync(spec: ProcessSpec) {
+  assert.equal(spec.program, "openwork-python")
+  const result = spawnSync(process.env.PYTHON312 || "python3", spec.args ?? [], {
+    input: spec.stdin, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  })
+  return { ok: result.status === 0, stdout: result.stdout }
+} } as ProcessService
+
+test("the member folder preserves other workspaces across multi-part reads and refuses stale windows, moved folders and links", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ollie-folder-")))
+  const dir = join(root, "Team", "Ollie")
+  const local = join(dir, ".opencode")
+  const file = join(local, "smore-linkedin-icp.json")
+  mkdirSync(dir, { recursive: true })
+  let live = true
+  const open = (key: string) => OllieFolder(python, dir, key, () => live, (v, k) => validFile(v, k, citedSignal))
+  const icp = { connection_id: "one", icp: "Designer", signals: ["hiring"], sequence_preferences: "No follow-up" }
+  try {
+    const first = open("a"), stale = open("a")
+    assert.equal(await first.read("icp", null), null)
+    assert.equal(await stale.read("icp", null), null)
+    await first.write("icp", icp)
+    assert.equal(statSync(file).mode & 0o777, 0o600)
+    await assert.rejects(stale.write("icp", { ...icp, connection_id: "two" }))
+    const second = open("b")
+    assert.equal(await second.read("icp", null), null)
+    const big = { ...icp, icp: "🦦".repeat(540000) }
+    await second.write("icp", big)
+    assert.deepEqual(await open("b").read("icp", null), big)
+    assert.deepEqual(await open("a").read("icp", null), icp)
+    await assert.rejects(first.write("icp", icp))
+    const original = read(file)
+    renameSync(local, join(dir, "previous"))
+    mkdirSync(local)
+    writeFileSync(file, original)
+    await assert.rejects(second.write("icp", icp))
+    rmSync(file)
+    symlinkSync(join(dir, "previous", "smore-linkedin-icp.json"), file)
+    await assert.rejects(open("a").read("icp", null))
+    rmSync(file)
+    linkSync(join(dir, "previous", "smore-linkedin-icp.json"), file)
+    await assert.rejects(open("a").read("icp", null))
+    assert.deepEqual(read(file), original)
+    live = false
+    await assert.rejects(open("b").read("queue", blank()), /Session changed/)
+  } finally { rmSync(root, { force: true, recursive: true }) }
+})
+
+type Widget = { kind: string; key?: string; text?: string; label?: string; items?: { id: string }[]; disabled?: boolean;
+  checked?: boolean; editor?: Editor; children?: Widget[]; onPress?: () => void; onChange?: (event: { value: string }) => void }
+export const widgets = new Proxy({}, { get: (_, kind) => (a: string | object, b?: Widget[]) =>
+  ({ kind, ...(typeof a === "string" ? { text: a } : a), children: Array.isArray(b) ? b.filter(Boolean) : [] }) })
+const flush = () => new Promise<void>(resolve => setImmediate(resolve))
+
+async function loadPanel() {
+  const load = async () => (await import("../gui/init.ts")).default as unknown as (ctx: WindowContext) => void
+  if (process.versions.bun) {
+    const { mock } = await import("bun:test")
+    mock.module("@opencode/plugin", () => ({ default: { defineWindow: (setup: unknown) => setup } }))
+    mock.module("@opencode/ui", () => ({ default: widgets }))
+    try { return await load() } finally { mock.restore() }
+  }
+  const { registerHooks } = await import("node:module")
+  const gui = new URL("../gui/", import.meta.url).href
+  const mocks = new Map([
+    ["@opencode/plugin", "export default { defineWindow: setup => setup }"],
+    ["@opencode/ui", `export { widgets as default } from ${JSON.stringify(import.meta.url)}`],
+  ])
+  const hooks = registerHooks({
+    resolve(id, options, next) {
+      if (options.parentURL?.startsWith(gui)) {
+        const source = mocks.get(id)
+        if (source) return next("data:text/javascript," + encodeURIComponent(source), options)
+        if (/^\.\.?\/.*\/?[\w-]+$/.test(id) && !id.endsWith(".ts")) return next(id + ".ts", options)
+      }
+      return next(id, options)
+    },
+  })
+  try { return await load() } finally { hooks.deregister() }
+}
+
+test("the package, panel and Ollie agree on the LinkedIn identity and face", () => {
+  const panel = JSON.parse(execFileSync(process.env.PYTHON312 || "python3", ["-I", "-B", "-c",
+    "import json, sys, tomllib; print(json.dumps(tomllib.load(sys.stdin.buffer)))"],
+  { input: read(join(checkout, "gui/plugin.toml")), encoding: "utf8" }))
+  const pkg = JSON.parse(read(join(checkout, "package.json")))
+  const { id } = panel
+  assert.equal(pkg.name, id)
+  assert.equal(pkg.version, panel.version)
+  assert.equal(pkg.exports["./gui-experimental"], "./gui/plugin.toml")
+  assert.equal(panel.entry, "init.ts")
+  assert.equal(id, "smore-linkedin")
+  assert.equal(blueprint.id, id)
+  assert.equal(blueprint.name, panel.name)
+  assert.equal(blueprint.role, "LinkedIn outreach")
+  assert.equal(blueprint.slash, "/smore-linkedin")
+  assert.equal(blueprint.shortcut, "alt+shift+l")
+  const { faceSvg, line, says, jobs, ...identity } = blueprint.teammate
+  assert.deepEqual(identity, {
+    id: "ollie", pluginId: id, name: "Ollie", role: blueprint.role,
+    panelId: `${id}:main`, slash: blueprint.slash, requiresSmoreAuth: true,
+  })
+  assert.equal(faceSvg, read(join(checkout, "gui/icons/face.svg")))
+  assert.ok(faceSvg.length <= 16384)
+  assert.ok(faceSvg.includes('viewBox="0 0 24 24"'))
+  assert.doesNotMatch(faceSvg, /<(?!(?:\/?(?:svg|g)|rect|circle|ellipse|polygon|path)\b)|&|url\(|\s(?:on\w+|style|href)=/i)
+  assert.deepEqual(jobs.map(job => [job.id, job.title]), [["signal-hunt", "Signal hunt"], ["inbox-check", "Inbox check"]])
+  for (const text of [line, says, ...jobs.map(job => job.line)]) assert.match(text, /^[^\x00-\x1f]{1,160}$/)
+  for (const job of jobs) {
+    assert.deepEqual(Object.keys(job).sort(), ["choices", "id", "line", "prompt", "title"])
+    assert.match(job.prompt, /^[^\x00-\x1f]{1,512}$/)
+    assert.deepEqual([...job.choices].sort(), ["hourly", "twice", "wd-0900"])
+  }
+})
+
+test("limited consent keeps the LinkedIn read views and needs only sender discovery at sign-in", () => {
+  const reads = ["linkedin:outreach:read", "linkedin:activity:read", "linkedin:inbox:read"]
+  const optional = ["linkedin:outreach:send", "linkedin:outreach:cancel", "linkedin:automation:write",
+    "linkedin:automation:approve", "outbound:lists:read", "research:read"]
+  assert.deepEqual([...blueprint.scopes].sort(), [...reads, ...optional].sort())
+  assert.deepEqual([...blueprint.optionalScopes].sort(), optional.sort())
+  assert.deepEqual(blueprint.requiredTools, ["smore_list_linkedin_connections"])
+  assert.ok(blueprint.toolScopes.smore_apply_linkedin_automation.includes("linkedin:automation:approve"))
+  assert.ok(blueprint.toolScopes.smore_submit_linkedin_message.includes("linkedin:outreach:send"))
+  assert.ok(blueprint.toolScopes.smore_append_linkedin_campaign.includes("linkedin:automation:write"))
+})
+
+test("the signed-out plugin registers its panel, both shortcuts and a disposable Ollie badge", async () => {
+  const events: unknown[] = []
+  const commands: CommandSpec[] = []
+  const panels: PanelSpec[] = []
+  const cleanup: (() => void)[] = []
+  const callbacks: (() => void)[] = []
+  const reconnect = () => callbacks.forEach(fn => fn())
+  const team = {
+    register(value: unknown) { events.push(value); return "handle" },
+    setBadge(handle: string, count: number) { events.push([handle, count]); return true },
+    unregister(handle: string) { events.push(handle); return true },
+  }
+  const services: Record<string, unknown> = {
+    Contracts: { Use: (name: string) => ({
+      Get: () => name === "camp.teammates" ? team : null, Generation: () => 1,
+      Changed: { Connect(fn: () => void) {
+        if (name === "camp.teammates") callbacks.push(fn)
+        return { Disconnect() { events.push("disconnected") } }
+      } },
+    }) },
+    Sessions: { Routed: () => null, RoutedChanged: { Connect() {} } },
+    Layout: { PanelState: () => "closed" },
+    Server: { IsLocal: () => true },
+    Secrets: { Available: () => true, GetAsync: async () => null },
+  }
+  const ctx = {
+    GetService: (name: string) => services[name],
+    CreateSignal: () => ({ Fire() {}, Version: () => 1 }),
+    CreateEditor: () => ({ Text: () => "", SetText() {}, Changed: { Connect() {} }, KeyPressed: { Connect() {} } }),
+    AddPanel: (panel: PanelSpec) => panels.push(panel),
+    AddCommand: (command: CommandSpec) => commands.push(command),
+    AddSlot() {},
+    Disposing: { Connect: (fn: () => void) => cleanup.push(fn) },
+  } as unknown as WindowContext
+  try {
+    const setup = await loadPanel()
+    setup(ctx)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(panels.map(panel => `${blueprint.id}:${panel.id}`), [blueprint.teammate.panelId])
+    assert.deepEqual(commands.map(command => command.bind).sort(), ["alt+shift+l", "mod+alt+m"])
+    assert.deepEqual(commands.find(command => command.bind === blueprint.shortcut)?.slash, { name: "smore-linkedin" })
+    assert.deepEqual(events, [blueprint.teammate, ["handle", 0]])
+    reconnect()
+    assert.deepEqual(events.slice(-3), ["handle", blueprint.teammate, ["handle", 0]])
+    for (const dispose of cleanup.splice(0)) dispose()
+    assert.deepEqual(events.slice(-2), ["disconnected", "handle"])
+    const count = events.length
+    reconnect()
+    assert.equal(events.length, count)
+  } finally {
+    for (const dispose of cleanup) dispose()
+  }
+})
+
+function desktop(directory: string, limited: boolean, profile = "local-profile") {
+  const workspaceId = "80808080-1111-2222-3333-777777777777"
+  const sessionId = "ses_camp_team_01ff_ollie"
+  const member = { id: sessionId, agent: "camp-team-01ff-ollie", serverId: "local", directory }
+  const sender = { connection_id: "selected", member_urn: "urn:li:fsd_profile:sender", display_name: "Pat Morgan",
+    confirmed_linkedin_sends_count: 7, status: "connected", can_send: true }
+  const { connection_id, member_urn: sender_urn } = sender
+  const policy = { connection_id, sender_urn, revision: 3, enabled: true, invitation_note_limit: 200, time_zone: "Europe/London",
+    weekly_invitation_limit: 65, daily_limit: 310, windows: [{ day: 1, start: "09:00", end: "17:00" }] }
+  const profile_url = "https://www.linkedin.com/in/sam-lee"
+  const recipient_urn = "urn:li:fsd_profile:sam"
+  const conversation_urn = "urn:li:conversation:sam"
+  const person_id = "00000000-1111-2222-3333-444444444444"
+  const source_url = "https://example.org/hiring"
+  const signal_summary = "We need two more designers."
+  const lead = { name: "Sam Lee", profile_url, headline: "Design lead", company: "Oak", signal_summary, source_url,
+    invitation_note: "Sam, how is the hiring going?", first_message: "Thanks for connecting, Sam." }
+  const message = { urn: "incoming", kind: "human", direction: "inbound", sender_urn: recipient_urn, recipient_urn,
+    conversation_urn, body: "Are you free on Monday?", sent_at: "2026-01-04T10:40:00Z" }
+  const row = { urn: conversation_urn, recipient_urn, sender_urn, person: { name: lead.name }, conversation_state: "", needs_reply: true,
+    invitation_context: { note: "Original invitation", sent_at: "2026-01-03T10:00:00Z" }, last_message: message }
+  const campaign = { connection_id, sender_urn, id: "campaign", name: "London", revision: 4, follow_up_delay_seconds: 90, status: "active" }
+  const templates: Record<string, string> = { after_accept: "Hello {first_name}", follow_up: "Is {company} still hiring?",
+    request_email: "Where should I send it?", thank_you: "Thank you!" }
+  const defaults = { revision: 8, after_accept_delay_seconds: 30, follow_up_delay_seconds: 3600, steps: Object.keys(templates),
+    templates: { after_accept: 4, follow_up: 7, request_email: 9, thank_you: 2 } }
+  const resource = "https://app.makesmores.com/api/v1/mcp"
+  const access = "local-fixture-private-access"
+  const refresh = "local-fixture-private-refresh"
+  const session = JSON.stringify([workspaceId, directory, sessionId])
+  const path = (kind: string) => join(directory, ".opencode", `smore-linkedin-${kind}.json`)
+  const queue = (): Queue => JSON.parse(read(path("queue"))).sessions[session]
+  const draft = { draft_id: "private-draft", type: "invite", platform: "linkedin", state: "queued", poll_after_s: 1 }
+  const calls: HttpRequest[] = [], dispatched: Queue[] = [], badges: number[] = [], links: string[] = []
+  type Args = Record<string, string>
+  const responses: Record<string, (args: Args) => unknown> = {
+    smore_list_linkedin_connections: () => ({ connections: [sender] }),
+    smore_get_linkedin_activity_policy: () => policy,
+    smore_list_linkedin_account_campaigns: () => ({ items: [campaign] }),
+    smore_list_linkedin_conversations: () => ({ items: [row] }),
+    smore_get_linkedin_conversation: () => ({ items: [message], inbox_complete: true }),
+    smore_get_linkedin_reply: () => { throw new Error("Unexpected receipt read") },
+    smore_mark_linkedin_conversation: ({ mark }) => ({ conversation_urn, sender_urn, conversation_state: mark }),
+    smore_list_linkedin_people: args => args.cursor ? { items: [{ linkedin_url: "https://www.linkedin.com/in/already" }] } :
+      { items: [], next_cursor: "another-page" },
+    smore_lookup_linkedin_post_comments: () => ({ items: [{ url: source_url, author: { url: profile_url }, comment: signal_summary }] }),
+    smore_list_linkedin_templates: ({ name, revision }) => ({ items: [{ name, revision, text: templates[name] }] }),
+    smore_get_linkedin_automation_defaults: () => defaults,
+    smore_preview_linkedin_template: ({ name, person_id, text }) => ({ name, person_id, text: (text ?? templates[name])
+      .replace("{first_name}", "Sam").replace("{company}", "Oak"), over_limit: false, missing: [], revision: text ? 0 : 4 }),
+    smore_draft_linkedin_message: () => draft,
+    smore_get_draft: () => ({ ...draft, state: "ready", options: [{ body: "Hi Sam!" }] }),
+    smore_list_linkedin_campaign_recipients: () => ({ items: [] }),
+    smore_apply_linkedin_automation: () => {
+      dispatched.push(queue())
+      return { defaults_revision: 8, results: [{ account_id: connection_id, sender_urn, result: "activated", revision: 9 }] }
+    },
+    smore_append_linkedin_campaign: () => { dispatched.push(queue()); throw new Error("Offline") },
+    smore_submit_linkedin_message: () => { dispatched.push(queue()); throw new Error("Unconfirmed submission") },
+  }
+  const tools = [...new Set([...chatTools, ...Object.keys(responses)])].map(name => ({ name, inputSchema: { type: "object" } }))
+  const request = new Map<string, unknown>()
+  type Peer = { workspaceId: string; profile: string; request(id: string): boolean; take(id: string): string | null; disconnect(): void }
+  let peer!: Peer
+  let routed: typeof member | null = null
+  let changed!: () => void, dispose!: () => void, render!: (view: { dark: boolean }) => Widget
+  let header!: (view: { Handler(fn: () => void): () => void }, props: SessionHeaderSlotProps) => Widget | null
+  const toggles: string[] = []
+  let withdrawn = false, removed = false, serial = 0, generation = 1, opened = 0
+  const team = { register: () => "ollie", setBadge: (_: string, count: number) => badges.push(count), unregister() {} }
+  const listeners = new Set<() => void>()
+  type Account = { workspaceId: string; profile: string }
+  const channel = { account: { workspaceId, profile } as Account | null, openAccount: () => { opened++ },
+    session: () => sessionId, take: (id: string) => {
+    const result = request.get(id)
+    request.delete(id)
+    return result
+  } }
+  const services: Record<string, unknown> = {
+    System: { RandomId: () => `generated-${++serial}`, OpenExternal: (url: string) => links.push(url) },
+    Contracts: {
+      Use: (name: string) => ({ Get: () => name === "camp.teammates" ? team : channel, Generation: () => generation,
+        Changed: { Connect(fn: () => void) {
+          if (name === "camp.smore.mcp") listeners.add(fn)
+          return { Disconnect: () => listeners.delete(fn) }
+        } } }),
+      Provide: (name: string, api: Peer) => {
+        assert.equal(name, "smore-linkedin.ollie")
+        peer = api
+        return { Withdraw() { withdrawn = true } }
+      },
+    },
+    Sessions: { Get: () => member, Routed: () => routed, RoutedChanged: { Connect(fn: () => void) { changed = fn } } },
+    Layout: { PanelState: () => "visible", TogglePanel: (id: string) => toggles.push(id) },
+    Server: { IsLocal: () => true },
+    Process: python,
+    Workspace: { StatAsync: async () => ({ exists: false }), WriteFileAsync() { throw new Error("Unexpected foreground save") } },
+    Secrets: {
+      Available: () => true,
+      GetAsync: async (key: string) => key === "smore.oauth.smore-linkedin" ?
+        JSON.stringify({ resource, workspace: workspaceId, scopes: limited ? blueprint.scopes.slice(0, 3) : blueprint.scopes,
+          client: "native", access, refresh, camp: JSON.stringify([profile, workspaceId]) }) : null,
+      DeleteAsync: async () => { removed = true; return true },
+    },
+    Http: { async FetchAsync(req: HttpRequest) {
+      if (req.url.endsWith("/.well-known/oauth-authorization-server")) return { ok: false }
+      calls.push(req)
+      const { id, params, method } = req.json
+      const result = method === "tools/list" ? { tools } : { structuredContent: await responses[params.name](params.arguments) }
+      return { status: 200, ok: true, json: { id, jsonrpc: "2.0", result } }
+    } },
+  }
+  const ctx = {
+    GetService: (name: string) => services[name],
+    CreateSignal: () => ({ Fire() {}, Version: () => 1 }),
+    CreateEditor() {
+      let text = ""
+      return { Text: () => text, SetText: (s: string) => { text = s }, Changed: { Connect() {} }, KeyPressed: { Connect() {} } }
+    },
+    AddSlot(spec: { at: string; render: typeof header }) { if (spec.at === "session.header") header = spec.render },
+    AddCommand() {}, AddPanel(spec: { render: typeof render }) { render = spec.render },
+    Disposing: { Connect(fn: () => void) { dispose = fn } },
+  } as unknown as WindowContext
+  const turn = async (name?: string, args: object = {}, changes: object = {}) => {
+    const id = `id-${++serial}`
+    request.set(id, { workspaceId, sessionId, directory, method: name ? "tools/call" : "tools/list",
+      params: { name, arguments: args }, ...changes })
+    assert.equal(peer.request(id), true)
+    assert.equal(request.has(id), true)
+    await flush()
+    const answer = peer.take(id)
+    assert.equal(peer.take(id), null)
+    if (!answer) throw new Error("Missing answer")
+    return JSON.parse(answer)
+  }
+  const tree = () => {
+    const all: Widget[] = []
+    function walk(node: Widget) { all.push(node); node.children?.forEach(walk) }
+    walk(render({ dark: false }))
+    return all
+  }
+  const words = () => tree().map(w => w.text).filter(Boolean).join("\n")
+  const control = (id: string) => {
+    const result = tree().find(w => w.key === id && (w.onChange || w.onPress || w.editor))
+    if (!result) throw new Error(`Missing ${id}: ${words()}`)
+    assert.notEqual(result.disabled, true)
+    return result
+  }
+  async function press(id: string, value?: string) {
+    const w = control(id)
+    if (w.onChange) w.onChange({ value: value ?? "" })
+    else w.onPress!()
+    await flush()
+  }
+  return { ctx, turn, lead, sender, policy, defaults, person_id, queue, path, session, dispatched, badges, links, calls, words, tree, control, press,
+    access, refresh, workspaceId, resource, responses,
+    profile, opened: () => opened, changeAccount: (account: Account | null, notify = true) => {
+      channel.account = account
+      generation++
+      if (notify) for (const fn of [...listeners]) fn()
+    },
+    toggles, header: (props: SessionHeaderSlotProps = {}) => header({ Handler: fn => fn }, { sessionId, directory, ...props }),
+    peer: () => peer, withdrawn: () => withdrawn, removed: () => removed, dispose: () => dispose(),
+    route: (other: boolean) => { routed = other ? { ...member, id: "unrelated", directory: "/another", agent: "someone-else" } : member; changed() },
+    sent: (name: string) => calls.filter(c => c.json.params.name === name).map(c => c.json.params.arguments) }
+}
+
+async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>, limited = false) {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "ollie-window-")))
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "task")
+  Object.defineProperty(globalThis, "task", { configurable: true, value: {
+    spawn: (fn: () => Promise<void>) => { void fn() }, defer: (fn: () => Promise<void>) => { void Promise.resolve().then(fn) },
+    wait: async () => {}, delay: () => ({ cancel() {} }),
+  } })
+  const f = desktop(directory, limited)
+  try {
+    const setup = await loadPanel()
+    setup(f.ctx)
+    await flush()
+    assert.equal(f.peer().workspaceId, f.workspaceId)
+    assert.equal(f.peer().profile, f.profile)
+    const list = await f.turn()
+    assert.equal(list.ok, true)
+    const allowed = limited ? ["smore_list_linkedin_connections", "smore_get_linkedin_activity_policy", "smore_list_linkedin_people",
+      "smore_list_linkedin_conversations", "smore_get_linkedin_conversation", "smore_list_linkedin_templates",
+      "smore_preview_linkedin_template", "smore_get_linkedin_automation_defaults"] : [...chatTools]
+    assert.deepEqual(list.value.map((t: { name: string }) => t.name).sort(), allowed.sort())
+    await run(f)
+    for (const call of f.calls) {
+      assert.equal(call.url, f.resource)
+      assert.equal(call.headers?.Authorization, `Bearer ${f.access}`)
+      assert.equal(call.headers?.["X-Workspace-ID"], f.workspaceId)
+    }
+    for (const kind of ["queue", "settings", "icp"]) if (existsSync(f.path(kind))) {
+      const file = read(f.path(kind))
+      assert.ok(!file.includes(f.access))
+      assert.ok(!file.includes(f.refresh))
+      assert.deepEqual(Object.keys(JSON.parse(file).sessions), [f.session])
+    }
+  } finally {
+    f.dispose()
+    if (previous) Object.defineProperty(globalThis, "task", previous)
+    else Reflect.deleteProperty(globalThis, "task")
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+test("the chat header toggles the local LinkedIn panel only for the current session, even when signed out", () => windowTest(async f => {
+  assert.equal(f.header(), null)
+  f.route(false)
+  const button = f.header()!
+  assert.equal(button.text, blueprint.slash)
+  assert.equal(f.header({ compact: true })?.label, `Toggle ${blueprint.name}`)
+  for (const props of [{ server: "remote" }, { active: false }, { directory: "/elsewhere" }, { sessionId: "another" }]) {
+    assert.equal(f.header(props), null)
+  }
+  button.onPress!()
+  f.route(true)
+  button.onPress!()
+  assert.deepEqual(f.toggles, ["main"])
+  f.route(false)
+  await f.press("tab", "Settings")
+  await f.press("signOut")
+  f.header()!.onPress!()
+  assert.deepEqual(f.toggles, ["main", "main"])
+  assert.ok(f.words().includes("Sign in to S’more"))
+}))
+
+test("a sender requiring verification cannot stage outreach and the workspace connection link is available", () => windowTest(async f => {
+  const connect_url = `https://app.makesmores.com/app/settings?platform=linkedin&workspace_id=${f.workspaceId}`
+  f.responses.smore_list_linkedin_connections = () => ({ connect_url, connections: [
+    { ...f.sender, status: "human_required", state: "connected", can_send: false },
+  ] })
+  await f.press("tick")
+  assert.ok(f.words().includes("No LinkedIn sender connected"))
+  assert.equal(f.badges.at(-1), 0)
+  await f.press("connect")
+  assert.deepEqual(f.links, [connect_url])
+  const icp = { connection_id: f.sender.connection_id, icp: "Designers", signals: ["hiring"], sequence_preferences: "Short" }
+  assert.equal((await f.turn("ollie_save_icp", icp)).error, "connection_required")
+  assert.equal(existsSync(f.path("icp")), false)
+  assert.equal(f.dispatched.length, 0)
+}))
+
+test("limited sign-in reads a stored thread and disables writes, drafting and discovery", () => windowTest(async f => {
+  f.route(false)
+  assert.ok(f.words().includes("Limited access"))
+  assert.ok(f.words().includes("View only"))
+  for (const name of ["smore_lookup_linkedin_post_comments", "smore_draft_linkedin_message"]) {
+    assert.equal((await f.turn(name, { idempotency_key: "draft-003" })).error, "missing_scope")
+    assert.deepEqual(f.sent(name), [])
+  }
+  await f.press("tab", "Inbox")
+  await f.press("refresh")
+  assert.ok(f.words().includes("Showing stored conversations"))
+  await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+  assert.ok(f.words().includes("Are you free on Monday?"))
+  for (const key of ["reply", "dictate", "mark:done", "mark:waiting_on_us"]) {
+    const button = f.tree().find(w => w.key === key && w.onPress)
+    assert.equal(button?.disabled, true)
+    button!.onPress!()
+  }
+  await flush()
+  assert.deepEqual(f.sent("smore_mark_linkedin_conversation"), [])
+  assert.equal(f.dispatched.length, 0)
+  assert.equal(existsSync(f.path("queue")), false)
+}, true))
+
+test("signed-in background staging binds evidence and saves approvals in the member folder across session changes", () => windowTest(async f => {
+  const { connection_id } = f.sender
+  f.route(false)
+  const icp = { connection_id, icp: "London designers", signals: ["hiring"], sequence_preferences: "Short" }
+  assert.deepEqual(await f.turn("ollie_save_icp", icp), { ok: true, value: { saved: true } })
+  assert.deepEqual(JSON.parse(read(f.path("icp"))).sessions[f.session], icp)
+  assert.equal(f.badges.at(-1), 1)
+  const observed = await f.turn("smore_lookup_linkedin_post_comments", {})
+  const { signal_type, observed_at } = observed.value
+  const card = { ...f.lead, signal_type, observed_at }
+  f.route(true)
+  const stage = (lead: object) => f.turn("ollie_stage_leads", { connection_id, leads: [lead] })
+  assert.equal((await stage({ ...card, signal_summary: "Invented" })).error, "invalid_row")
+  assert.deepEqual((await stage(card)).value, { staged: 1, skipped: 0 })
+  assert.deepEqual((await stage(card)).value, { staged: 0, skipped: 1 })
+  assert.deepEqual(f.sent("smore_list_linkedin_people").map(a => a.cursor), [undefined, "another-page", undefined, "another-page"])
+  assert.equal(f.badges.at(-1), 2)
+  assert.ok(f.words().includes(card.signal_summary))
+  const id = f.queue().cards[0].row_id
+  await f.press("source")
+  assert.deepEqual(f.links, [card.source_url])
+  await f.press(`edit:${id}`)
+  const note = f.control("note:input").editor!
+  assert.equal(note.Text(), card.invitation_note)
+  note.SetText("Sam, how are the two design roles going?")
+  await f.press("save")
+  await f.press("batch")
+  for (const expected of ["Review & enroll", f.sender.display_name, "1 recipient", "65 invitations per week", f.policy.time_zone,
+    "Sam, how are the two design roles going?", card.first_message]) assert.ok(f.words().includes(expected))
+  f.route(false)
+  await flush()
+  assert.equal(f.dispatched.length, 0)
+  await f.press(`enroll:${id}`)
+  await f.press("confirm")
+  assert.equal(f.dispatched[0].cards[0].state, "checking")
+  assert.equal(f.dispatched[0].enrollments[0].sender_urn, f.sender.member_urn)
+  assert.deepEqual(f.dispatched[0].enrollments[0].request, f.sent("smore_append_linkedin_campaign")[0])
+  await f.press("reload")
+  await f.press("check")
+  assert.equal(f.queue().cards[0].state, "checking")
+  assert.equal(f.sent("smore_append_linkedin_campaign").length, 1)
+  f.peer().disconnect()
+  assert.equal((await f.turn("ollie_stage_leads", { connection_id, leads: [card] })).error, "signed_out")
+  await f.turn()
+  assert.equal((await stage(card)).error, "invalid_row")
+}))
+
+test("a sourced first name and employer are visible before enrollment, and an empty personal message preserves automation", () => windowTest(async f => {
+  const { connection_id } = f.sender
+  const { profile_url, company } = f.lead
+  f.responses.smore_lookup_people_search = () => ({ people: [{ profile_url, first_name: "Sam", company }] })
+  await f.turn("smore_lookup_people_search")
+  const { signal_type, observed_at } = (await f.turn("smore_lookup_linkedin_post_comments")).value
+  const card = { ...f.lead, signal_type, observed_at, first_name: "Invented", first_message: "" }
+  assert.deepEqual((await f.turn("ollie_stage_leads", { connection_id, leads: [card] })).value, { staged: 1, skipped: 0 })
+  assert.equal(f.queue().cards[0].first_name, "Sam")
+  await f.press("batch")
+  assert.ok(f.words().includes("Add to workspace contacts if new: Sam · Oak"))
+  assert.ok(f.words().includes("Previously approved account messages or sequences may still run."))
+  assert.equal(f.dispatched.length, 0)
+  await f.press("confirm")
+  const [submitted] = f.dispatched[0].enrollments[0].request.rows as Record<string, unknown>[]
+  assert.equal(submitted.first_name, "Sam")
+  assert.equal(submitted.company, "Oak")
+  assert.equal(submitted.first_message, "")
+  assert.deepEqual(f.dispatched[0].enrollments[0].request, f.sent("smore_append_linkedin_campaign")[0])
+}))
+
+test("staging requires a successful saved preview with a real person and complete merge fields", () => windowTest(async f => {
+  const args = { connection_id: f.sender.connection_id, defaults_revision: f.defaults.revision }
+  const tool = "smore_preview_linkedin_template"
+  const preview = { name: "after_accept", person_id: f.person_id }
+  const original = f.responses[tool]
+  assert.equal((await f.turn(tool, { ...preview, text: "Unsaved" })).ok, true)
+  assert.equal((await f.turn("ollie_stage_sequence", args)).error, "revision_conflict")
+  for (const invalid of [{ missing: ["company"] }, { over_limit: true }, { revision: 0 }, { text: "" }, { person_id: "other" }]) {
+    f.responses[tool] = original
+    assert.equal((await f.turn(tool, preview)).ok, true)
+    f.responses[tool] = a => ({ ...original(a) as object, ...invalid })
+    assert.equal((await f.turn(tool, preview)).ok, true)
+    assert.equal((await f.turn("ollie_stage_sequence", args)).error, "revision_conflict")
+  }
+  assert.deepEqual(f.sent("smore_list_linkedin_templates"), [])
+  assert.equal(existsSync(f.path("queue")), false)
+}))
+
+test("chat cannot send, choose another sender, read arbitrary drafts or apply defaults; sequence review loads exact revisions", () => windowTest(async f => {
+  const { connection_id, member_urn } = f.sender
+  const args = { connection_id, defaults_revision: f.defaults.revision }
+  for (const tool of ["smore_apply_linkedin_automation", "smore_submit_linkedin_message", "smore_append_linkedin_campaign",
+    "smore_create_linkedin_campaign", "smore_submit_linkedin_outreach", "smore_get_draft", "smore_choose_draft"]) {
+    assert.equal((await f.turn(tool, args)).ok, false)
+    assert.deepEqual(f.sent(tool), [])
+  }
+  assert.equal((await f.turn("smore_list_linkedin_connections", {}, { workspaceId: "another" })).error, "signed_out")
+  assert.equal((await f.turn("smore_list_linkedin_connections", {}, { sessionId: "ses_camp_team_01ff_scout" })).error, "signed_out")
+  const draft = { type: "invite", source_text: "Sam, are you hiring?", idempotency_key: "draft-001" }
+  assert.equal((await f.turn("smore_draft_linkedin_message", { ...draft, sender_urn: member_urn })).error, "account_forbidden")
+  await f.press("tab", "Settings")
+  assert.ok(f.words().includes("7 / 100 confirmed sends"))
+  await f.press("learning")
+  assert.equal((await f.turn("smore_draft_linkedin_message", { ...draft, learning_threshold: 1 })).value.state, "ready")
+  assert.deepEqual(f.sent("smore_draft_linkedin_message"), [draft])
+  assert.deepEqual(f.sent("smore_get_draft"), [{ draft_id: "private-draft" }])
+  f.sender.confirmed_linkedin_sends_count = 100
+  await f.press("tab", "Outreach")
+  await f.press("tick")
+  const next = { ...draft, idempotency_key: "draft-002" }
+  await f.turn("smore_draft_linkedin_message", next)
+  assert.deepEqual(f.sent("smore_draft_linkedin_message")[1], { ...next, sender_urn: member_urn, learning_threshold: 100 })
+  assert.equal((await f.turn("ollie_stage_sequence", args)).error, "revision_conflict")
+  assert.equal((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok, true)
+  assert.equal((await f.turn("ollie_stage_sequence", { ...args, defaults_revision: 42 })).error, "revision_conflict")
+  assert.deepEqual((await f.turn("ollie_stage_sequence", args)).value, { staged: true, defaults_revision: 8 })
+  const review = f.queue().activations[0].review
+  assert.deepEqual(f.defaults.steps, review.steps)
+  assert.deepEqual(f.sent("smore_preview_linkedin_template").slice(1), review.steps.map(name =>
+    ({ name, person_id: f.person_id, text: review.templates[name] })))
+  await f.press("sequence:8")
+  for (const copy of ["Approve sequence", "30 seconds", "3600 seconds", ...Object.values(review.templates), ...Object.values(review.previews)]) {
+    assert.ok(f.words().includes(copy!))
+  }
+  await f.press("cancel")
+  assert.equal(f.dispatched.length, 0)
+  await f.press("sequence:8")
+  await f.press("confirm")
+  assert.equal(f.dispatched[0].activations[0].state, "checking")
+  assert.ok(f.dispatched[0].activations[0].key)
+  assert.deepEqual(f.sent("smore_apply_linkedin_automation"), [{ defaults_revision: 8, account_ids: [connection_id] }])
+  assert.equal(f.queue().activations[0].state, "applied")
+}))
+
+test("senders without a confirmed count can use outreach and inbox without submitting learning fields", () => windowTest(async f => {
+  f.route(false)
+  await f.press("tab", "Settings")
+  await f.press("learning")
+  const { confirmed_linkedin_sends_count: _, ...sender } = f.sender
+  const original = f.responses.smore_list_linkedin_connections
+  f.responses.smore_list_linkedin_connections = () => ({ connections: [sender] })
+  await f.press("tab", "Outreach")
+  await f.press("tick")
+  await f.press("tab", "Settings")
+  assert.ok(f.words().includes("Learning is unavailable"))
+  assert.ok(!f.words().includes("0 / 100 confirmed sends"))
+  assert.equal(f.control("learning").checked, true)
+  await f.press("tab", "Inbox")
+  await f.press(JSON.stringify([sender.member_urn, "urn:li:conversation:sam", ""]))
+  f.control("reply:input").editor!.SetText("Monday works.")
+  await f.press("reply")
+  assert.ok(f.words().includes("Learning is off"))
+  await f.press("confirm")
+  const [reply] = f.sent("smore_submit_linkedin_message")
+  assert.ok(!Object.hasOwn(reply, "voice_confirmation"))
+  const observed = await f.turn("smore_lookup_linkedin_post_comments")
+  const { signal_type, observed_at } = observed.value
+  const lead = { ...f.lead, signal_type, observed_at }
+  const { connection_id } = sender
+  assert.deepEqual((await f.turn("ollie_stage_leads", { connection_id, leads: [lead] })).value, { staged: 1, skipped: 0 })
+  await f.press("tab", "Outreach")
+  await f.press("batch")
+  assert.ok(f.words().includes("Learning is off"))
+  await f.press("confirm")
+  const [row] = f.sent("smore_append_linkedin_campaign")[0].rows
+  assert.ok(!Object.hasOwn(row, "voice_confirmation"))
+  assert.ok(!Object.hasOwn(row, "signal_context"))
+  await f.press("tab", "Settings")
+  await f.press("learning")
+  const toggle = f.tree().find(w => w.key === "learning" && w.onChange)
+  assert.equal(toggle?.disabled, true)
+  toggle!.onChange!({ value: "true" })
+  await flush()
+  assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].learningEnabled, false)
+  f.sender.confirmed_linkedin_sends_count = 0
+  f.responses.smore_list_linkedin_connections = original
+  await f.press("tab", "Outreach")
+  await f.press("tick")
+  await f.press("tab", "Settings")
+  assert.ok(f.words().includes("0 / 100 confirmed sends"))
+  assert.equal(f.control("learning").checked, false)
+}))
+
+test("targeting preferences cannot lower the active learning threshold or enable personalized drafting", () => windowTest(async f => {
+  f.route(false)
+  await f.press("tab", "Settings")
+  await f.press("learning")
+  const icp = { connection_id: f.sender.connection_id, icp: "London designers", signals: ["hiring"], sequence_preferences: "Short", threshold: 1 }
+  assert.equal((await f.turn("ollie_save_icp", icp)).ok, true)
+  assert.deepEqual(JSON.parse(read(f.path("icp"))).sessions[f.session], icp)
+  assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].learningThreshold, 100)
+  assert.ok(f.words().includes("7 / 100 confirmed sends"))
+  const draft = { type: "invite", source_text: "Sam, are you hiring?", idempotency_key: "draft-003" }
+  assert.equal((await f.turn("smore_draft_linkedin_message", draft)).value.state, "ready")
+  assert.deepEqual(f.sent("smore_draft_linkedin_message"), [draft])
+}))
+
+test("slow suggestions resume from this session’s receipt without another paid submission", () => windowTest(async f => {
+  const tool = "smore_draft_linkedin_message"
+  const input = { type: "invite", source_text: "Sam, are you hiring?", idempotency_key: "draft-slow" }
+  const receipt = { draft_id: "slow" }
+  const started = { ...receipt, platform: "linkedin", type: "invite", state: "queued", poll_after_s: 125 }
+  f.responses[tool] = () => started
+  f.responses.smore_get_draft = () => ({ ...started, state: "ready", options: [{ body: "Are you hiring, Sam?" }] })
+  assert.equal((await f.turn("ollie_check_draft", receipt)).ok, false)
+  assert.equal((await f.turn(tool, input)).value.state, "queued")
+  assert.equal((await f.turn("ollie_check_draft", { draft_id: "other" })).ok, false)
+  assert.equal((await f.turn("ollie_check_draft", { ...receipt, sender_urn: f.sender.member_urn })).ok, false)
+  assert.equal((await f.turn("ollie_check_draft", receipt)).value.state, "queued")
+  assert.deepEqual(f.sent("smore_get_draft"), [])
+  const now = Date.now
+  Date.now = () => now() + 126000
+  try {
+    const result = await f.turn("ollie_check_draft", receipt)
+    assert.equal(result.value.options[0].body, "Are you hiring, Sam?")
+    assert.equal((await f.turn("ollie_check_draft", receipt)).ok, false)
+    assert.deepEqual(f.sent(tool), [input])
+    assert.deepEqual(f.sent("smore_get_draft"), [receipt])
+    f.responses[tool] = () => ({ ...started, state: "ready" })
+    assert.equal((await f.turn(tool, input)).value.options[0].body, "Are you hiring, Sam?")
+    assert.deepEqual(f.sent("smore_get_draft"), [receipt, receipt])
+  } finally { Date.now = now }
+}))
+
+test("checking a personal suggestion stops when learning is disabled or the bridge disconnects", () => windowTest(async f => {
+  const input = { type: "invite", source_text: "Sam, are you hiring?", idempotency_key: "draft-wait" }
+  const receipt = { draft_id: "waiting" }
+  f.responses.smore_draft_linkedin_message = () => ({ ...receipt, platform: "linkedin", type: "invite", state: "writing", poll_after_s: 125 })
+  f.sender.confirmed_linkedin_sends_count = 100
+  await f.press("tick")
+  await f.press("tab", "Settings")
+  await f.press("learning")
+  assert.equal((await f.turn("smore_draft_linkedin_message", input)).value.state, "writing")
+  await f.press("learning")
+  assert.equal((await f.turn("ollie_check_draft", receipt)).ok, false)
+  await f.press("learning")
+  assert.equal((await f.turn("ollie_check_draft", receipt)).ok, false)
+  assert.equal((await f.turn("smore_draft_linkedin_message", input)).value.state, "writing")
+  f.peer().disconnect()
+  await flush()
+  assert.equal((await f.turn()).ok, true)
+  assert.equal((await f.turn("ollie_check_draft", receipt)).ok, false)
+  assert.deepEqual(f.sent("smore_get_draft"), [])
+}))
+
+test("a stale preferences file cannot enable learning in memory", () => windowTest(async f => {
+  f.route(false)
+  f.sender.confirmed_linkedin_sends_count = 150
+  await f.press("tick")
+  await f.press("tab", "Settings")
+  await f.press("cadence")
+  const path = f.path("settings")
+  const before = read(path) + "\n"
+  writeFileSync(path, before)
+  await f.press("learning")
+  assert.ok(f.words().includes("Couldn’t save preferences"))
+  assert.equal(f.control("learning").checked, false)
+  assert.equal(read(path), before)
+  const draft = { type: "invite", source_text: "Sam, are you hiring?", idempotency_key: "draft-004" }
+  assert.equal((await f.turn("smore_draft_linkedin_message", draft)).value.state, "ready")
+  assert.deepEqual(f.sent("smore_draft_linkedin_message"), [draft])
+}))
+
+test("a replaced sender between review and confirmation stops the reply before any write", () => windowTest(async f => {
+  f.route(false)
+  await f.press("tab", "Inbox")
+  await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+  f.control("reply:input").editor!.SetText("Monday works.")
+  await f.press("reply")
+  assert.ok(f.words().includes(f.sender.member_urn))
+  f.sender.member_urn = "urn:li:fsd_profile:replacement"
+  await f.press("confirm")
+  assert.ok(f.words().includes("The sender or approval changed"))
+  assert.equal(existsSync(f.path("queue")), false)
+  assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+}))
+
+test("a reply confirmation rechecks the recipient, latest message and uncertain delivery on later inbox pages", () => windowTest(async f => {
+  const list = f.responses.smore_list_linkedin_conversations
+  const row = (list({}) as { items: { last_message: object }[] }).items[0]
+  const pending = [{ kind: "reply", body: "Elsewhere", state: "send_unknown", queued_at: "2026-01-08T10:00:00Z" }]
+  f.route(false)
+  await f.press("tab", "Inbox")
+  await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+  const body = "How about Monday?"
+  f.control("reply:input").editor!.SetText(body)
+  for (const change of [{ recipient_urn: "urn:li:fsd_profile:replacement" },
+    { last_message: { ...row.last_message, urn: "newer" } }, { last_message: undefined }, { pending }]) {
+    await f.press("reply")
+    f.responses.smore_list_linkedin_conversations = ({ cursor }) => cursor === "next" ?
+      { items: [{ ...row, ...change }] } : { items: [], next_cursor: "next" }
+    await f.press("confirm")
+    assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+    assert.equal(existsSync(f.path("queue")), false)
+    if ("pending" in change) {
+      assert.ok(f.words().includes("uncertain delivery"))
+      assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+    } else assert.ok(f.words().includes("conversation changed"))
+    f.responses.smore_list_linkedin_conversations = list
+    await f.press("refresh")
+    assert.equal(f.control("reply:input").editor!.Text(), body)
+  }
+  await f.press("reply")
+  await f.press("confirm")
+  assert.equal(f.sent("smore_submit_linkedin_message").length, 1)
+}))
+
+test("refresh never carries an unsent reply over to another recipient", () => windowTest(async f => {
+  const row = (f.responses.smore_list_linkedin_conversations({}) as { items: object[] }).items[0]
+  const message = (f.responses.smore_get_linkedin_conversation({}) as { items: object[] }).items[0]
+  f.route(false)
+  await f.press("tab", "Inbox")
+  const id = JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""])
+  await f.press(id)
+  f.control("reply:input").editor!.SetText("For Sam only")
+  const recipient_urn = "urn:li:fsd_profile:new"
+  f.responses.smore_list_linkedin_conversations = () => ({ items: [{ ...row, recipient_urn, person: { name: "New" } }] })
+  f.responses.smore_get_linkedin_conversation = () => ({ items: [{ ...message, recipient_urn, sender_urn: recipient_urn }] })
+  await f.press("refresh")
+  assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+  await f.press(id)
+  assert.equal(f.control("reply:input").editor!.Text(), "")
+  assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+}))
+
+test("inbox opens blank, binds the reply and preserves an interrupted submission across reload and sign-out", () => windowTest(async f => {
+  f.route(true)
+  await f.press("tab", "Inbox")
+  assert.deepEqual(f.control("inboxFilter").items?.map(v => v.id), ["Waiting on you", "All", "Done"])
+  const row = JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""])
+  await f.press(row)
+  assert.ok(f.words().includes("Original invitation"))
+  assert.ok(f.words().includes("Are you free on Monday?"))
+  const editor = f.control("reply:input").editor!
+  assert.equal(editor.Text(), "")
+  await f.press("mark:done")
+  assert.equal(f.badges.at(-1), 0)
+  await f.press("mark:waiting_on_us")
+  assert.equal(f.badges.at(-1), 1)
+  const body = "How about Monday? https://example.org/details"
+  editor.SetText(body)
+  assert.ok(f.words().includes("Review reply"))
+  await f.press("reply")
+  assert.ok(f.words().includes(body))
+  assert.equal(f.dispatched.length, 0)
+  await f.press("confirm")
+  const lock = f.dispatched[0].replies[0]
+  assert.equal(lock.receipt.state, "checking")
+  assert.deepEqual(f.sent("smore_submit_linkedin_message"), [{ ...lock.args, expected_inbound_urn: "incoming", body, idempotency_key: lock.key }])
+  await f.press("reload")
+  await f.press("tab", "Inbox")
+  await f.press(row)
+  assert.ok(f.words().includes("Checking delivery"))
+  assert.ok(!f.words().includes("Review reply"))
+  await f.press("check")
+  assert.equal(f.sent("smore_submit_linkedin_message").length, 1)
+  await f.press("tab", "Settings")
+  await f.press("signOut")
+  assert.equal(f.withdrawn(), true)
+  assert.equal(f.removed(), true)
+  assert.equal(f.peer().request("expired"), false)
+  assert.ok(f.words().includes("Sign in to S’more"))
+  assert.ok(!f.words().includes(body))
+}))
+
+test("another client’s uncertain send holds the composer until refresh; recovery checks the approved run across reloads", () => windowTest(async f => {
+  const list = f.responses.smore_list_linkedin_conversations
+  const row = (list({}) as { items: object[] }).items[0]
+  const pending = [{ kind: "reply", body: "Sent elsewhere", state: "send_unknown", queued_at: "2026-01-03T10:00:00Z" }]
+  const conversation_urn = "urn:li:conversation:sam"
+  f.responses.smore_list_linkedin_conversations = () => ({ items: [{ ...row, pending }] })
+  f.route(false)
+  await f.press("tab", "Inbox")
+  await f.press("refresh")
+  await f.press(JSON.stringify([f.sender.member_urn, conversation_urn, ""]))
+  assert.ok(f.words().includes("uncertain delivery"))
+  assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+  f.responses.smore_list_linkedin_conversations = list
+  await f.press("refresh")
+  f.control("reply:input").editor!.SetText("Monday works.")
+  const ack = { reply_id: "reply", run_id: "approved-run" }
+  f.responses.smore_submit_linkedin_message = () => ack
+  const status = { ...ack, conversation_urn, expected_inbound_urn: "incoming", delivery: "sent" }
+  f.responses.smore_get_linkedin_reply = () => ({ ...status, run_id: "another" })
+  await f.press("reply")
+  await f.press("confirm")
+  assert.deepEqual(f.queue().replies[0].receipt, { state: "checking", receiptId: ack.reply_id, runId: ack.run_id, detail: "Delivery is uncertain. Check the conversation in S’more before sending anything else." })
+  await f.press("reload")
+  assert.equal(f.queue().replies[0].receipt.state, "checking")
+  f.responses.smore_get_linkedin_reply = () => status
+  await f.press("tick")
+  assert.deepEqual(f.queue().replies[0].receipt, { state: "sent", receiptId: ack.reply_id, runId: ack.run_id })
+  assert.equal(f.sent("smore_get_linkedin_reply").length, 3)
+  assert.equal(f.sent("smore_submit_linkedin_message").length, 1)
+}))
+
+test("the installer can be repeated and removes only its own LinkedIn link", () => {
+  const home = mkdtempSync(join(tmpdir(), "smore-install-"))
+  try {
+    const install = (...args: string[]) => execFileSync("sh", [join(checkout, "install.sh"), ...args],
+      { env: { ...process.env, OPENCODE_CONFIG_DIR: home }, stdio: "pipe" })
+    const dest = join(home, "plugins", blueprint.id)
+    install()
+    install()
+    assert.equal(read(join(dest, "init.ts")), read(join(checkout, "gui/init.ts")))
+    assert.throws(() => install("--uninstall", "other"))
+    install("--uninstall")
+    assert.equal(existsSync(dest), false)
+    symlinkSync(home, dest)
+    assert.throws(() => install("--uninstall"))
+    assert.throws(() => install())
+    assert.equal(realpathSync(dest), realpathSync(home))
+    rmSync(dest)
+    mkdirSync(dest)
+    assert.throws(() => install("--uninstall"))
+    assert.throws(() => install())
+    assert.equal(existsSync(dest), true)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test("Camp sign-out while reviewing a reply clears the panel, approval, badge and relay even without a foreground session", () => windowTest(async f => {
+  await f.press("tab", "Inbox")
+  await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+  f.control("reply:input").editor!.SetText("Monday works.")
+  await f.press("reply")
+  const confirm = f.control("confirm")
+  const peer = f.peer()
+  const before = f.calls.length
+  f.changeAccount(null)
+  confirm.onPress!()
+  await flush()
+  assert.ok(f.withdrawn())
+  assert.equal(f.badges.at(-1), 0)
+  assert.equal(peer.request("expired"), false)
+  assert.ok(f.words().includes("Sign in to S’more"))
+  assert.ok(!f.words().includes("Monday works."))
+  await f.press("signIn")
+  assert.equal(f.opened(), 1)
+  f.route(true)
+  await flush()
+  assert.ok(f.words().includes("Open Camp account"))
+  assert.equal(f.calls.length, before)
+  assert.deepEqual(f.dispatched, [])
+}))
+
+test("a workspace or user switch rejects the old grant before notification and while another local chat is open", () => windowTest(async f => {
+  f.route(true)
+  await f.press("tab", "Settings")
+  await f.press("workspace")
+  assert.equal(f.opened(), 1)
+  await f.press("tab", "Outreach")
+  const before = f.calls.length
+  const first = f.peer()
+  const tick = f.control("tick")
+  for (const account of [{ profile: f.profile, workspaceId: "11111111-2222-3333-4444-555555555555" },
+    { profile: "another-profile", workspaceId: f.workspaceId }]) {
+    f.changeAccount(account, false)
+    assert.equal(first.request("stale"), false)
+    tick.onPress!()
+    f.changeAccount(account)
+    await flush()
+    assert.ok(f.words().includes("Sign in to S’more"))
+    assert.equal(f.badges.at(-1), 0)
+    assert.equal(f.calls.length, before)
+  }
+  f.changeAccount({ workspaceId: f.workspaceId, profile: f.profile })
+  await flush()
+  assert.notEqual(f.peer(), first)
+  assert.equal((await f.turn()).ok, true)
+  assert.equal(f.badges.at(-1), 1)
+}))
+
+if (process.versions.bun) {
+  const { check, manifest, scan } = await import("../scripts/check-rules.ts")
+  const { syncCamp } = await import("../scripts/sync-camp.ts")
+
+  test("Bun validates the plugin against the installed Desktop schema", () => {
+    const { id } = manifest(checkout)
+    const panel = Bun.TOML.parse(read(join(checkout, "gui/plugin.toml"))) as { name: string }
+    assert.equal(id, blueprint.id)
+    assert.equal(panel.name, blueprint.name)
+  })
+
+  test("the TypeScript scanner identifies comments without mistaking literals or a leading shebang for trivia", () => {
+    for (const suffix of ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs"]) {
+      const scanFile = (text: string) => scan("example." + suffix, text, true)
+      for (const text of [
+        "// initial", "const value = 'ok' /* hidden */", "const value = `item ${1 /* hidden */} next`",
+        "const value = `item ${1} next` // hidden", "/** docs */ function run() {}", "const a = /[/]/; // end",
+        "const s = 'x';\n#!second",
+      ]) assert.throws(() => scanFile(text))
+      scanFile("#!/usr/bin/env bun\nconst value = 'https://example.net/*path*/'")
+      scanFile("const value = `https://example.net/${1}/**`")
+      scanFile("const value = /https?:\\/\\//")
+    }
+    scan("panel.tsx", "const v = <label>https://example.com</label>", true)
+    assert.throws(() => scan("panel.tsx", "const v = <label>{/* hidden */}</label>", true), /comment/)
+  })
+
+  test("visible text rejects vendor and agent names in literals, templates and JSX", () => {
+    for (const word of ["Claude", "anthropic", "OpenAI", "firecrawl", "scrapecreators", "alexandria", "Pinned session", "in chat",
+      "Fire_Crawl", "Fire-Crawl", "Fire.Crawl", "Fire Crawl", "Scrape Creators", "scrape.creators", "Scrape_Creators",
+      "Fiber", "fiber-ai", "Fiber AI", "FIBER.AI", "fiber_ai", "AnyAPI", "ANY.api", "Any API", "any-api", "any_api",
+      "ember-v1", "ember-reply-v1", "prose-1"]) {
+      for (const text of [`ui.text("${word}")`, `ui.text(\`a \${n} ${word}\`)`, `const v = <label>${word}</label>`]) {
+        assert.throws(() => scan("panel.tsx", text, true), /wording/)
+      }
+    }
+    assert.throws(() => scan("panel.ts", 'ui.text("Open" + "AI")', true), /wording/)
+    for (const text of ['ui.text("Fi" + ("ber" as const))', 'ui.text(`Any-${"A"}PI`)', 'ui.text("Fi\\u0062er")',
+      'ui.text("scrape" + ("_" + "creators"))']) assert.throws(() => scan("panel.ts", text, true), /wording/)
+    assert.throws(() => scan("panel.ts", "class DraftManager {}", true), /noun/)
+    scan("tests.ts", 'const vendor = "anthropic"', false)
+  })
+
+  test("a writer ID is only valid in the model argument of its own draft request", () => {
+    for (const name of ["gui/adapter.ts", "adapter.ts"]) {
+      for (const [tool, model] of [["reddit_post", "ember-v1"], ["reddit_reply", "ember-reply-v1"], ["linkedin_message", "prose-1"]]) {
+        const request = `api.call<Writing>("smore_draft_${tool}", { model: "${model}" }, key)`
+        scan(name, request, true)
+        for (const bad of [request.replace("model:", "title:"), request.replace(model, "OpenAI"),
+          request.replace("api.call", "ui.text"), request.replace(tool, "other"), `const data = { model: "${model}" }`]) {
+          assert.throws(() => scan(name, bad, true), /wording/)
+        }
+        assert.throws(() => scan("gui/core/surface.ts", request, true), /wording/)
+      }
+    }
+  })
+
+  test("instructions allow only the one-line rule at every depth; prohibited folders and links fail closed", () => {
+    const root = mkdtempSync(join(tmpdir(), "smore-rules-"))
+    try {
+      const nested = join(root, "gui", "nested")
+      mkdirSync(nested, { recursive: true })
+      for (const name of ["AGENTS.md", "CLAUDE.md"]) {
+        const file = join(nested, name)
+        for (const invalid of ["", "more", "Do not add or retain code comments.\n\n"]) {
+          writeFileSync(file, invalid)
+          assert.throws(() => check(root), /instructions/)
+        }
+        writeFileSync(file, "Do not add or retain code comments.\n")
+        check(root)
+      }
+      for (const dir of [".claude", ".cursor", ".codex", ".agents", ".opencode"]) {
+        mkdirSync(join(nested, dir))
+        assert.throws(() => check(root), /prohibited/)
+        rmSync(join(nested, dir), { recursive: true })
+      }
+      for (const name of ["AGENTS.override.md", "CLAUDE.local.md", "copilot-instructions.md", ".cursorrules", "GEMINI.md"]) {
+        writeFileSync(join(nested, name), "extra instructions")
+        assert.throws(() => check(root), /prohibited/)
+        rmSync(join(nested, name))
+      }
+      symlinkSync(root, join(nested, "link"))
+      assert.throws(() => check(root), /prohibited/)
+    } finally { rmSync(root, { force: true, recursive: true }) }
+  })
+
+  test("the installer and panel assets reject comments and keep vendor names out of copy", () => {
+    const root = mkdtempSync(join(tmpdir(), "smore-assets-"))
+    try {
+      mkdirSync(join(root, "gui"))
+      writeFileSync(join(root, "install.sh"), `#!/bin/sh\nprintf '%s\\n' '#fff' "$#"\n`)
+      writeFileSync(join(root, "gui/plugin.toml"), 'color = "#fff"\n')
+      check(root)
+      for (const [file, text, error] of [
+        ["install.sh", "#!/bin/sh\nset -eu # comment\n", /comment/],
+        ["gui/plugin.toml", 'color = "#fff" # comment\n', /comment/],
+        ["gui/face.svg", "<svg><!-- hidden --></svg>", /comment/],
+        ["gui/plugin.toml", 'description = "Any-API"\n', /wording/],
+        ["gui/face.svg", "<svg><title>Fiber</title></svg>", /wording/],
+        ["gui/labels.json", '{"title":"Scrape.Creators"}', /wording/],
+        ["package.json", '{"description":"Fire_Crawl"}', /wording/],
+      ] as const) {
+        writeFileSync(join(root, file), text)
+        assert.throws(() => check(root), error)
+        rmSync(join(root, file))
+      }
+    } finally { rmSync(root, { force: true, recursive: true }) }
+  })
+
+  test("Camp sync checks the committed source, delegates to Desktop and verifies bytes and the notice pin", () => {
+    const temp = realpathSync(mkdtempSync(join(tmpdir(), "smore-sync-")))
+    try {
+      const repo = join(temp, "source")
+      const camp = join(temp, "camp")
+      const template = join(temp, "trusted template")
+      const desktop = join(camp, "packages/desktop")
+      const notice = join(desktop, "THIRD_PARTY_NOTICES.md")
+      const script = join(desktop, "scripts/sync-smore-plugin.mjs")
+      mkdirSync(repo)
+      mkdirSync(template)
+      for (const part of ["gui", "package.json", "LICENSE"]) cpSync(join(checkout, part), join(repo, part), { recursive: true })
+      const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: "pipe" }).trim()
+      git("init", "-q")
+      git("add", "gui", "LICENSE", "package.json")
+      git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture")
+      mkdirSync(join(desktop, "plugins"), { recursive: true })
+      mkdirSync(join(desktop, "scripts"))
+      writeFileSync(notice, "# Notices\n")
+      const { id, version } = manifest(repo)
+      const commit = git("rev-parse", "HEAD")
+      const pin = `[${id} v${version}](https://github.com/teslashibe/${id}/tree/${commit})`
+      const expected = `# Notices\n\n---\n\n## ${id}\n\n${pin}\n\n${read(join(repo, "LICENSE"))}`
+      const fixture = join(desktop, "fixture.md")
+      writeFileSync(fixture, expected)
+      const copy = `
+import { cpSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+process.chdir(join(import.meta.dir, ".."))
+const args = process.argv.slice(2)
+writeFileSync("args.json", JSON.stringify(args))
+cpSync(join(args[0], "gui"), "plugins/smore-linkedin", { recursive: true })
+writeFileSync("THIRD_PARTY_NOTICES.md", readFileSync("fixture.md"))
+`
+      writeFileSync(script, copy)
+      const sync = () => syncCamp(repo, camp)
+      const target = sync()
+      assert.deepEqual(JSON.parse(read(join(desktop, "args.json"))), [repo])
+      assert.equal(read(join(target, "init.ts")), read(join(repo, "gui/init.ts")))
+      const once = read(notice)
+      assert.ok(once.includes(`## ${blueprint.id}`))
+      assert.ok(once.includes("MIT License"))
+      assert.ok(once.includes(pin))
+      syncCamp(repo, camp, template)
+      assert.deepEqual(JSON.parse(read(join(desktop, "args.json"))), [repo, template])
+      assert.equal(read(notice), once)
+      writeFileSync(fixture, expected.replace(commit, "old"))
+      assert.throws(sync, /notice/)
+      writeFileSync(fixture, expected)
+      writeFileSync(script, copy + 'writeFileSync("plugins/smore-linkedin/init.ts", "export const changed = true")\n')
+      assert.throws(sync, /differ/)
+      writeFileSync(script, copy)
+      const ignored = join(repo, "gui/ignored.ts")
+      writeFileSync(join(repo, ".git/info/exclude"), "gui/ignored.ts\n")
+      writeFileSync(ignored, "export const test = true\n")
+      assert.throws(sync, /Commit/)
+      rmSync(ignored)
+      const link = join(temp, "elsewhere")
+      linkSync(join(target, "init.ts"), link)
+      assert.throws(sync, /Review/)
+      rmSync(link)
+      mkdirSync(join(repo, "gui/node_modules"))
+      assert.throws(sync, /dependency/)
+      rmSync(join(repo, "gui/node_modules"), { recursive: true })
+      writeFileSync(join(repo, "gui/init.ts"), "// refused")
+      assert.throws(sync, /comment/)
+      writeFileSync(join(repo, "gui/init.ts"), "export const changed = true\n")
+      assert.throws(sync, /Commit/)
+    } finally { rmSync(temp, { recursive: true, force: true }) }
+  })
+}
