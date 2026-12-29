@@ -2886,6 +2886,477 @@ for (const readTool of ["smore_get_linkedin_activity_policy", "smore_list_linked
   }))
 }
 
+for (const change of ["member", "disconnected", "same"]) for (const slow of ["first", "last"]) for (const start of ["chat", "hourly"]) {
+  test(`shared renewal orders sidebar and chat by HTTP dispatch: ${change}, ${slow} delayed, ${start} first`, () => windowTest(async f => {
+    const hourly = await hourlyTick(f)
+    const list = "smore_list_linkedin_connections"
+    const http = f.ctx.GetService("Http")
+    const fetch = http.FetchAsync
+    const renew = gate(), delay = gate()
+    const attempts: HttpRequest[] = []
+    let tokens = 0
+    Object.assign(f.ctx.GetService("Secrets"), { SetAsync: async () => true })
+    Object.assign(http, { async FetchAsync(req: HttpRequest) {
+      if (req.url.endsWith("/oauth/token")) {
+        tokens++
+        await renew.wait
+        return { status: 200, ok: true, json: { resource: f.resource, token_type: "Bearer",
+          scope: blueprint.scopes.join(" "), access_token: f.access, refresh_token: f.refresh } }
+      }
+      if (req.json?.params.name !== list) return fetch(req)
+      const attempt = attempts.push(req)
+      if (attempt <= 2) return { status: 401 }
+      const sender = { ...f.sender, confirmed_linkedin_sends_count: attempt }
+      if (attempt === 4 && change === "member") sender.member_urn += "-new"
+      if (attempt === 4 && change === "disconnected") sender.status = "disconnected"
+      if (attempt === (slow === "first" ? 3 : 4)) await delay.wait
+      return { status: 200, ok: true, json: { jsonrpc: "2.0", id: req.json.id, result: { structuredContent: { connections: [sender] } } } }
+    } })
+    const early = start === "chat" ? f.start(list) : hourly()
+    await flush()
+    const request = typeof early === "string" ? early : f.start(list)
+    const refresh = typeof early === "string" ? hourly() : early
+    try {
+      await flush()
+      assert.equal(attempts.length, 2)
+      assert.equal(tokens, 1)
+      renew.release()
+      await flush()
+      assert.equal(attempts.length, 4)
+      assert.deepEqual(attempts.slice(2).map(a => a.json.id).sort(), attempts.slice(0, 2).map(a => a.json.id).sort())
+    } finally { renew.release(); delay.release(); await refresh; await flush() }
+    const listing = JSON.parse(f.peer().take(request)!)
+    assert.ok(listing.ok)
+    const chatLast = attempts[3].json === attempts[start === "chat" ? 0 : 1].json
+    assert.equal(attempts[chatLast ? 2 : 3].json, attempts[start === "chat" ? 1 : 0].json)
+    assert.equal(listing.value.connections[0].confirmed_linkedin_sends_count, chatLast ? 4 : 3)
+    const draft = "smore_draft_linkedin_message"
+    const args = { type: "invite", source_text: "Hi Sam", idempotency_key: "renewal-order" }
+    await f.press("tab", "Settings")
+    const replacement = change === "member" && !chatLast
+    assert.equal(f.words().includes(f.sender.member_urn + "-new"), replacement)
+    const result = await f.turn(draft, args)
+    if (change === "same" || replacement) {
+      assert.match(f.words(), /4 \/ 100 confirmed sends/)
+      assert.equal(result.ok, true)
+      assert.deepEqual(f.sent(draft), [args])
+    } else {
+      assert.equal(result.error, "connection_required")
+      assert.deepEqual(f.sent(draft), [])
+    }
+  }))
+}
+
+for (const action of ["reply", "enrollment", "sequence"]) for (const timing of ["lock", "lost lock", "renewal"]) {
+  test(`disconnect before ${action} dispatch can be reviewed again: ${timing}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, action)
+    const before = existsSync(f.path("queue")) ? f.queue() : blank()
+    const pause = gate()
+    let held = false
+    const service = f.ctx.GetService("Process")
+    const run = service.RunAsync
+    if (timing === "renewal") renewOn(f, tool, async () => { held = true; await pause.wait })
+    else Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+      const answer = await run(spec)
+      if (!held && JSON.parse(spec.stdin!).updates?.[0]?.name === "queue") {
+        held = true
+        await pause.wait
+        if (timing === "lost lock") throw new Error("Missing acknowledgement")
+      }
+      return answer
+    } })
+    try {
+      await f.press("confirm")
+      assert.ok(held)
+      assert.match(JSON.stringify(f.queue()), /checking/)
+      f.peer().disconnect()
+      assert.ok((await f.turn()).ok)
+    } finally { pause.release(); await flush() }
+    assert.deepEqual(f.sent(tool), [])
+    assert.deepEqual(f.queue(), before)
+    if (action === "reply") await reviewSam(f)
+    else await f.press(action === "sequence" ? "sequence:8" : "batch")
+    await f.press("cancel")
+    assert.deepEqual(f.sent(tool), [])
+  }))
+}
+
+for (const action of ["reply", "enrollment", "sequence"]) for (const timing of ["first", "renewed"]) {
+  for (const outcome of ["accepted", "credits_required", "send_unknown", "offline"]) {
+    test(`disconnect during ${timing} ${action} HTTP response: ${outcome}`, () => windowTest(async f => {
+      const tool = await reviewAction(f, action)
+      const pause = gate()
+      const http = f.ctx.GetService("Http")
+      const fetch = http.FetchAsync
+      let held = 0
+      Object.assign(http, { async FetchAsync(req: HttpRequest) {
+        if (req.json?.params.name === tool) {
+          held++
+          await pause.wait
+          if (outcome === "offline") throw new Error("Missing response")
+        }
+        return fetch(req)
+      } })
+      if (timing === "renewed") renewOn(f, tool, async () => {})
+      const receipt = { reply_id: "one", run_id: "approved" }
+      if (outcome !== "accepted") f.refusals.set(tool, outcome)
+      else if (action === "reply") {
+        f.responses[tool] = () => receipt
+        f.responses.smore_get_linkedin_reply = () => ({ ...receipt, delivery: "sent",
+          conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming" })
+      } else if (action === "enrollment") {
+        f.responses[tool] = () => ({ campaign_id: "campaign", revision: 5, batch_id: "batch", batch_enrollment_id: "added",
+          added_row_ids: [f.queue().cards[0].row_id], already_present_row_ids: [], conflicting_row_ids: [], blocked_row_ids: [] })
+      }
+      try {
+        await f.press("confirm")
+        assert.ok(held)
+        assert.match(JSON.stringify(f.queue()), /checking/)
+        f.peer().disconnect()
+        assert.ok((await f.turn()).ok)
+      } finally { pause.release(); await flush() }
+      const saved = f.queue()
+      const expected = outcome === "credits_required" ? "blocked" : outcome !== "accepted" ? "checking" :
+        action === "reply" ? "sent" : action === "enrollment" ? "enrolled" : "applied"
+      const item = saved.replies[0]?.receipt ?? saved.cards[0] ?? saved.activations[0]
+      assert.equal(item.state, expected)
+      if (expected === "blocked") assert.match(item.detail!, /credit/)
+      if (expected === "sent") assert.deepEqual(item, { state: "sent", receiptId: "one", runId: "approved" })
+      if (action === "reply" && expected === "checking") {
+        await f.press("tab", "Inbox")
+        await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+        assert.ok(!f.tree().some(w => w.key === "reply:input"))
+      }
+      f.peer().disconnect()
+      assert.ok((await f.turn()).ok)
+      assert.equal(held, 1)
+      assert.equal(f.sent(tool).length, outcome === "offline" ? 0 : 1)
+      const after = f.queue()
+      assert.equal((after.replies[0]?.receipt ?? after.cards[0] ?? after.activations[0]).state, expected)
+    }))
+  }
+}
+
+for (const action of ["refresh", "thread", "mark", "open"]) for (const change of ["member", "same"]) {
+  test(`manual ${action} overlaps hourly sender change: ${change}`, () => windowTest(async f => {
+    const hourly = await hourlyTick(f)
+    await f.press("tab", "Inbox")
+    const key = JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""])
+    if (action !== "open") await f.press(key)
+    const tool = action === "refresh" ? "smore_list_linkedin_conversations" :
+      action === "mark" ? "smore_mark_linkedin_conversation" : "smore_get_linkedin_conversation"
+    const original = f.responses[tool]
+    let held = false
+    const pause = gate()
+    f.responses[tool] = async args => {
+      const answer = original(args)
+      held = true
+      await pause.wait
+      return answer
+    }
+    try {
+      await f.press(action === "mark" ? "mark:done" : action === "open" ? key : "refresh")
+      assert.ok(held)
+      f.responses[tool] = original
+      if (change === "member") {
+        const sender = { ...f.sender, member_urn: f.sender.member_urn + "-new" }
+        f.responses.smore_list_linkedin_connections = () => ({ connections: [sender] })
+        f.responses.smore_get_linkedin_activity_policy = () => ({ ...f.policy, sender_urn: sender.member_urn })
+        f.responses.smore_list_linkedin_conversations = () => ({ items: [] })
+      }
+      await hourly()
+    } finally { pause.release(); await flush() }
+    assert.equal(f.words().includes("Sam Lee"), change === "same")
+    assert.equal(f.tree().some(w => w.key === "reply:input"), change === "same")
+    if (change === "member") assert.equal(f.badges.at(-1), 0)
+    assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+  }))
+}
+
+for (const prior of ["refused", "none"]) for (const newer of [false, true]) {
+  test(`late sequence preview with ${prior} and newer review=${newer}`, () => windowTest(async f => {
+    const stage = "ollie_stage_sequence"
+    const preview = "smore_preview_linkedin_template"
+    const account_id = f.sender.connection_id
+    const args = { connection_id: account_id, defaults_revision: 8 }
+    const apply = "smore_apply_linkedin_automation"
+    assert.ok((await f.turn(preview, { name: "after_accept", person_id: f.person_id })).ok)
+    if (prior === "refused") {
+      assert.ok((await f.turn(stage, args)).ok)
+      f.responses[apply] = () => ({ defaults_revision: 8, results: [{ account_id, sender_urn: f.sender.member_urn, result: "conflict" }] })
+      await f.press("sequence:8")
+      await f.press("confirm")
+      assert.equal(f.queue().activations[0].restage, true)
+    }
+    const pause = gate()
+    let held = false
+    const original = f.responses[preview]
+    f.responses[preview] = async input => {
+      if (input.text && !held) { held = true; await pause.wait }
+      return original(input)
+    }
+    const request = f.start(stage, args)
+    let latest = ""
+    try {
+      await flush()
+      assert.ok(held)
+      if (newer) {
+        f.defaults.revision++
+        assert.ok((await f.turn(stage, { ...args, defaults_revision: 9 })).ok)
+        latest = read(f.path("queue"))
+      }
+    } finally { pause.release(); await flush() }
+    const answer = JSON.parse(f.peer().take(request)!)
+    assert.equal(answer.ok, !newer)
+    if (newer) {
+      assert.equal(answer.error, "revision_conflict")
+      assert.equal(read(f.path("queue")), latest)
+    }
+    assert.deepEqual(f.queue().activations.filter(a => a.state === "new").map(a => a.revision), [newer ? 9 : 8])
+    assert.equal(f.sent(apply).length, prior === "refused" ? 1 : 0)
+  }))
+}
+
+for (const edit of ["threshold", "workspace", "same"]) for (const disconnect of [true, false]) {
+  test(`queued opt-out and another settings write: ${edit}, disconnect=${disconnect}`, () => windowTest(async f => {
+    const { polling, saving, held } = await olderReceipt(f)
+    f.sender.confirmed_linkedin_sends_count = 100
+    await f.press("tab", "Settings")
+    await f.press("learning")
+    const path = f.path("settings")
+    const readSettings = () => JSON.parse(read(path))
+    const expected = readSettings()
+    assert.equal(expected.sessions[f.session].learningEnabled, true)
+    try {
+      polling.release()
+      await flush()
+      assert.ok(held())
+      await f.press("learning")
+      if (edit === "threshold") expected.sessions[f.session].learningThreshold = 3
+      if (edit === "workspace") expected.sessions.other = { ...expected.sessions[f.session], microphone: "other" }
+      writeFileSync(path, JSON.stringify(expected))
+      if (disconnect) {
+        f.peer().disconnect()
+        assert.ok((await f.turn()).ok)
+      }
+    } finally { saving.release(); await flush() }
+    expected.sessions[f.session].learningEnabled = false
+    assert.deepEqual(readSettings(), expected)
+    f.peer().disconnect()
+    assert.ok((await f.turn()).ok)
+    await f.press("tab", "Settings")
+    assert.equal(f.control("learning").checked, false)
+    if (edit === "threshold") assert.match(f.words(), /100 \/ 3 confirmed sends/)
+    const draft = "smore_draft_linkedin_message"
+    const args = { type: "invite", source_text: "Hello Sam", idempotency_key: "edited-settings" }
+    assert.ok((await f.turn(draft, args)).ok)
+    assert.deepEqual(f.sent(draft), [args])
+    assert.deepEqual(readSettings(), expected)
+    if (edit === "workspace") {
+      delete expected.sessions.other
+      writeFileSync(path, JSON.stringify(expected))
+    }
+  }))
+}
+
+for (const outcome of ["committed", "lost", "failed"]) {
+  test(`in-flight opt-out and an intervening threshold change on reconnect: ${outcome}`, () => windowTest(async f => {
+    f.sender.confirmed_linkedin_sends_count = 100
+    await f.press("tab", "Settings")
+    await f.press("learning")
+    const path = f.path("settings")
+    const load = () => JSON.parse(read(path))
+    const service = f.ctx.GetService("Process")
+    const run = service.RunAsync
+    const pause = gate()
+    let held = false
+    Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+      if (held || JSON.parse(spec.stdin!).updates?.[0]?.name !== "settings") return run(spec)
+      held = true
+      await pause.wait
+      if (outcome === "failed") throw new Error("Disk unavailable")
+      const saved = await run(spec)
+      if (outcome === "lost") throw new Error("Missing acknowledgement")
+      return saved
+    } })
+    try {
+      await f.press("learning")
+      assert.ok(held)
+      const file = load()
+      assert.equal(file.sessions[f.session].learningEnabled, true)
+      file.sessions[f.session].learningThreshold = 17
+      writeFileSync(path, JSON.stringify(file))
+      f.peer().disconnect()
+      assert.ok((await f.turn()).ok)
+    } finally { pause.release(); await flush() }
+    if (outcome === "failed") assert.match(f.words(), /Couldn’t save your opt-out/)
+    const saved = load().sessions[f.session]
+    assert.equal(saved.learningThreshold, 17)
+    assert.equal(saved.learningEnabled, outcome === "failed")
+    await f.press("tab", "Settings")
+    assert.equal(f.control("learning").checked, false)
+    const draft = "smore_draft_linkedin_message"
+    const args = { type: "invite", source_text: "Hello Sam", idempotency_key: "preferences" }
+    assert.ok((await f.turn(draft, args)).ok)
+    assert.deepEqual(f.sent(draft), [args])
+  }))
+}
+
+for (const action of ["reply", "enrollment", "sequence"]) for (const outcome of ["committed", "stale", "changed", "failed"]) {
+  test(`${action} approval with a lost lock acknowledgement: ${outcome}`, () => windowTest(async f => {
+    const tool = await reviewAction(f, action)
+    const file = f.path("queue")
+    const previous = existsSync(file) ? f.queue() : blank()
+    const service = f.ctx.GetService("Process")
+    const run = service.RunAsync
+    let saves = 0, competing = ""
+    Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+      const update = JSON.parse(spec.stdin!).updates?.[0]
+      if (update?.name !== "queue" || ++saves > 1) return run(spec)
+      if (outcome === "failed") throw new Error("Write failed")
+      if (outcome === "stale") {
+        competing = update.write
+        writeFileSync(file, competing)
+        return run(spec)
+      }
+      assert.ok((await run(spec)).ok)
+      if (outcome === "changed") {
+        competing = read(file) + "\n"
+        writeFileSync(file, competing)
+      }
+      throw new Error("Missing acknowledgement")
+    } })
+    await f.press("confirm")
+    assert.deepEqual(f.sent(tool), [])
+    assert.equal(saves, outcome === "committed" ? 2 : 1)
+    if (competing) {
+      assert.equal(read(file), competing)
+      assert.match(competing, /checking/)
+    } else assert.deepEqual(existsSync(file) ? f.queue() : blank(), previous)
+  }))
+}
+
+for (const delivery of ["sent", "cancelled", "failed", "send_unknown", "mismatched", "offline"]) {
+  test(`receipt check across disconnect settles the original reply only: ${delivery}`, () => windowTest(async f => {
+    const submit = "smore_submit_linkedin_message"
+    const lookup = "smore_get_linkedin_reply"
+    const receipt = { reply_id: "one", run_id: "approved" }
+    const pause = gate()
+    f.responses[submit] = () => receipt
+    f.responses[lookup] = async () => {
+      await pause.wait
+      if (delivery === "offline") throw new Error("Offline")
+      return { ...receipt, delivery: delivery === "mismatched" ? "sent" : delivery,
+        conversation_urn: delivery === "mismatched" ? "other" : "urn:li:conversation:sam", expected_inbound_urn: "incoming" }
+    }
+    await reviewSam(f)
+    try {
+      await f.press("confirm")
+      assert.deepEqual(f.sent(lookup), [{ reply_id: "one" }])
+      assert.equal(f.queue().replies[0].receipt.state, "queued")
+      f.peer().disconnect()
+      await flush()
+    } finally { pause.release(); await flush() }
+    const expected = delivery === "offline" ? "queued" : delivery === "sent" ? "sent" :
+      delivery === "failed" || delivery === "cancelled" ? "blocked" : "checking"
+    const saved = f.queue().replies[0]
+    assert.equal(saved.receipt.state, expected)
+    assert.equal(saved.receipt.receiptId, "one")
+    assert.equal(saved.receipt.runId, "approved")
+    assert.equal(saved.key, f.sent(submit)[0].idempotency_key)
+    assert.equal(f.sent(lookup).length, 1)
+    assert.ok((await f.turn()).ok)
+    assert.equal(f.sent(lookup).length, expected === "queued" || expected === "checking" ? 2 : 1)
+    assert.equal(f.sent(submit).length, 1)
+    assert.deepEqual(f.queue().replies, [saved])
+  }))
+}
+
+for (const phase of ["before", "after"]) for (const change of ["login", "workspace", "sign-out", "dispose"]) {
+  test(`disconnect after a later ${change} ${phase} reply dispatch`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "reply")
+    const pause = gate()
+    const service = f.ctx.GetService("Process")
+    const run = service.RunAsync
+    let held = false
+    if (phase === "before") Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+      const answer = await run(spec)
+      if (!held && JSON.parse(spec.stdin!).updates?.[0]?.name === "queue") {
+        held = true
+        await pause.wait
+      }
+      return answer
+    } })
+    f.responses[tool] = async () => {
+      held = true
+      await pause.wait
+      return { reply_id: "known", run_id: "original" }
+    }
+    try {
+      await f.press("confirm")
+      assert.ok(held)
+      assert.equal(f.queue().replies[0].receipt.state, "checking")
+      if (change === "dispose") f.dispose()
+      else if (change === "sign-out") f.changeAccount(null)
+      else if (change === "workspace") f.changeAccount({ workspaceId: "12345678-1111-2222-3333-777777777777", profile: f.profile })
+      else f.changeAccount({ workspaceId: f.workspaceId, profile: "other" }, false)
+      await flush()
+    } finally { pause.release(); await flush() }
+    const saved = f.queue().replies
+    assert.equal(saved.length, phase === "after" ? 1 : 0)
+    if (phase === "after") {
+      assert.equal(saved[0].key, f.sent(tool)[0].idempotency_key)
+      assert.deepEqual(saved[0].receipt, { state: "queued", receiptId: "known", runId: "original" })
+    }
+    assert.equal(f.sent(tool).length, saved.length)
+    assert.deepEqual(f.sent("smore_get_linkedin_reply"), [])
+    if (change !== "dispose") assert.doesNotMatch(f.words(), /Monday works|Sam Lee/)
+  }))
+}
+
+for (const phase of ["before", "after"]) {
+  test(`disconnect and a replaced Ollie folder ${phase} reply dispatch`, () => windowTest(async f => {
+    const tool = await reviewAction(f, "reply")
+    const pause = gate()
+    const service = f.ctx.GetService("Process")
+    const run = service.RunAsync
+    let held = false
+    if (phase === "before") Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+      const answer = await run(spec)
+      if (!held && JSON.parse(spec.stdin!).updates?.[0]?.name === "queue") {
+        held = true
+        await pause.wait
+      }
+      return answer
+    } })
+    f.responses[tool] = async () => {
+      held = true
+      await pause.wait
+      return { reply_id: "known", run_id: "original" }
+    }
+    const file = f.path("queue")
+    const folder = resolve(file, "..")
+    const original = folder + "-saved"
+    let saved = ""
+    try {
+      await f.press("confirm")
+      assert.ok(held)
+      saved = read(file)
+      f.peer().disconnect()
+      renameSync(folder, original)
+      mkdirSync(folder)
+      writeFileSync(file, saved)
+    } finally { pause.release(); await flush() }
+    assert.equal(read(file), saved)
+    assert.equal(read(join(original, "smore-linkedin-queue.json")), saved)
+    assert.equal(f.sent(tool).length, phase === "after" ? 1 : 0)
+    assert.deepEqual(f.sent("smore_get_linkedin_reply"), [])
+    assert.ok((await f.turn()).ok)
+    assert.equal(f.queue().replies[0].receipt.state, "checking")
+    assert.equal(f.sent(tool).length, phase === "after" ? 1 : 0)
+  }))
+}
+
 async function renewedListing(f: Desktop, change: string) {
   const tool = "smore_list_linkedin_connections"
   const original = f.responses[tool]
@@ -3299,6 +3770,154 @@ for (const change of ["edited", "missing", "committed"]) {
     assert.equal(writes, 2)
     assert.deepEqual(f.dispatched, [])
   }))
+}
+
+for (const outcome of ["lock", "lost lock", "accepted", "blocked", "unknown", "changed", "receipt save", "lost receipt save",
+    "failed receipt save", "failed opt-out", "saved opt-out", "changed opt-out"]) for (const early of [false, true]) {
+  test(`standalone reply across a session switch: ${outcome}, return early=${early}`, async () => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "ollie-local-")))
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "task")
+    Object.defineProperty(globalThis, "task", { configurable: true, value: {
+      spawn: (fn: () => Promise<void>) => { void fn() }, defer: (fn: () => Promise<void>) => { void Promise.resolve().then(fn) },
+      wait: async () => {}, delay: () => ({ cancel() {} }),
+    } })
+    const f = desktop(directory, false)
+    const pause = gate()
+    const local = new Map<string, string>()
+    const other = new Map<string, string>()
+    const path = ".opencode/smore-linkedin-queue.json"
+    const prefs = ".opencode/smore-linkedin-settings.json"
+    const consent = outcome.endsWith("opt-out")
+    const saving = outcome.endsWith("receipt save")
+    const saved = (): Queue => JSON.parse(local.get(path)!).sessions[f.session]
+    const files = () => f.ctx.GetService("Sessions").Routed()?.directory === directory ? local : other
+    const lock = outcome.endsWith("lock")
+    let held = false
+    try {
+      const secrets = f.ctx.GetService("Secrets")
+      const lookup = secrets.GetAsync
+      Object.assign(secrets, { async GetAsync(key: string) {
+        const value = await lookup(key)
+        if (!value) return null
+        const grant = JSON.parse(value)
+        delete grant.camp
+        return JSON.stringify(grant)
+      } })
+      const contracts = f.ctx.GetService("Contracts")
+      const use = contracts.Use
+      Object.assign(contracts, { Use: (name: string) => ({ ...use(name), Get: () => undefined }) })
+      Object.assign(f.ctx.GetService("Workspace"), {
+        async StatAsync(name: string) { return { exists: files().has(name), isDir: false } },
+        async ReadFileAsync(name: string) { return { text: files().get(name) } },
+        async WriteFileAsync(name: string, value: string) {
+          if (!held && ((consent && name === prefs && !JSON.parse(value).sessions[f.session].learningEnabled) ||
+              (saving && name === path && JSON.parse(value).sessions[f.session].replies[0].receipt.state === "queued"))) {
+            held = true
+            const original = files()
+            await pause.wait
+            if (outcome.startsWith("failed") || outcome === "changed opt-out") throw new Error("Write failed")
+            original.set(name, value)
+            if (outcome.startsWith("lost")) throw new Error("Missing acknowledgement")
+            return { ok: true }
+          }
+          files().set(name, value)
+          if (lock && !held && name === path) {
+            held = true
+            await pause.wait
+            if (outcome === "lost lock") throw new Error("Missing acknowledgement")
+          }
+          return { ok: true }
+        },
+      })
+      const setup = await loadPanel()
+      setup(f.ctx)
+      f.route(false)
+      await flush()
+      if (consent) {
+        await f.press("tab", "Settings")
+        await f.press("learning")
+        assert.ok(f.control("learning").checked)
+        await f.press("learning")
+        assert.ok(held)
+        f.route(true)
+        await flush()
+        if (outcome === "changed opt-out") {
+          const value = JSON.parse(local.get(prefs)!)
+          value.sessions[f.session].learningThreshold = 204
+          local.set(prefs, JSON.stringify(value))
+        }
+        if (early) f.route(false)
+        await flush()
+        pause.release()
+        await flush()
+        if (!early) f.route(false)
+        await flush()
+        const latest = JSON.parse(local.get(prefs)!).sessions[f.session]
+        assert.equal(other.size, 0)
+        assert.equal(latest.learningEnabled, outcome !== "saved opt-out")
+        assert.equal(latest.learningThreshold, outcome === "changed opt-out" ? 204 : 100)
+        if (latest.learningEnabled) assert.match(f.words(), /Couldn’t save your opt-out/)
+        else assert.doesNotMatch(f.words(), /Couldn’t save your opt-out/)
+        await f.press("tab", "Settings")
+        assert.equal(f.control("learning").checked, false)
+        assert.deepEqual(f.dispatched, [])
+        return
+      }
+      const tool = await reviewAction(f, "reply")
+      const http = f.ctx.GetService("Http")
+      const fetch = http.FetchAsync
+      Object.assign(http, { async FetchAsync(req: HttpRequest) {
+        if (!saving && req.json?.params.name === tool) {
+          held = true
+          await pause.wait
+        }
+        return fetch(req)
+      } })
+      const receipt = { reply_id: "one", run_id: "approved" }
+      if (outcome === "blocked" || outcome === "unknown") f.refusals.set(tool, outcome === "unknown" ? "send_unknown" : "credits_required")
+      else f.responses[tool] = () => receipt
+      f.responses.smore_get_linkedin_reply = () => ({ ...receipt, delivery: "sent",
+        conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming" })
+      await f.press("confirm")
+      assert.ok(held)
+      assert.equal(saved().replies[0].receipt.state, "checking")
+      f.route(true)
+      await flush()
+      const changed = saved()
+      if (outcome === "changed") {
+        changed.replies[0].args = { ...changed.replies[0].args, body: "Changed in another window." }
+        local.set(path, JSON.stringify({ version: 1, sessions: { [f.session]: changed } }))
+      }
+      if (early) f.route(false)
+      await flush()
+      pause.release()
+      await flush()
+      if (!early) f.route(false)
+      await flush()
+      assert.equal(other.size, 0)
+      assert.equal(f.sent(tool).length, lock ? 0 : 1)
+      if (lock) {
+        assert.deepEqual(saved(), blank())
+        await reviewSam(f)
+        await f.press("confirm")
+        assert.equal(f.sent(tool).length, 1)
+        assert.equal(saved().replies[0].receipt.state, "sent")
+      } else if (outcome === "changed") assert.deepEqual(saved(), changed)
+      else {
+        const state = outcome === "unknown" ? "checking" : outcome === "blocked" ? "blocked" : "sent"
+        assert.equal(saved().replies[0].receipt.state, state)
+        if (state === "sent") assert.deepEqual(saved().replies[0].receipt, { state, receiptId: "one", runId: "approved" })
+      }
+      assert.ok(!local.get(path)!.includes(f.access))
+      assert.ok(!local.get(path)!.includes(f.refresh))
+    } finally {
+      pause.release()
+      f.dispose()
+      if (previous) Object.defineProperty(globalThis, "task", previous)
+      else Reflect.deleteProperty(globalThis, "task")
+      rmSync(directory, { force: true, recursive: true })
+    }
+  })
 }
 
 for (const action of ["opt-out", "learning", "sender", "threshold", "unchanged"]) for (const lost of [false, true]) {

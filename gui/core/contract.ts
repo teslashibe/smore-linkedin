@@ -1,4 +1,4 @@
-import type { BeforeSend, Blueprint, Contract as API, Failure, Tool } from "./types"
+import type { BeforeSend, Blueprint, Contract as API, Dispatch, Failure, Tool } from "./types"
 import type { Transport } from "./transport"
 
 const words: Record<Failure, string> = {
@@ -149,6 +149,8 @@ function snapshot(args: Record<string, unknown>) {
 }
 
 export function Contract(blueprint: Blueprint, transport: ReturnType<typeof Transport>): API {
+  const receipts = new Set(["smore_submit_linkedin_message", "smore_get_linkedin_reply",
+    "smore_append_linkedin_campaign", "smore_create_linkedin_campaign", "smore_apply_linkedin_automation"])
   const required = blueprint.scopes.filter(scope => !blueprint.optionalScopes?.includes(scope))
   const toolScopes = new Map<string, string[]>(Object.entries(blueprint.toolScopes ?? {}))
   let cache: { session: string; tools: Promise<readonly Tool[]> } | undefined
@@ -198,7 +200,8 @@ export function Contract(blueprint: Blueprint, transport: ReturnType<typeof Tran
     return list
   }
 
-  async function call<T>(name: string, args: Record<string, unknown>, key?: string, beforeSend?: BeforeSend): Promise<T> {
+  async function call<T>(name: string, args: Record<string, unknown>, key?: string, beforeSend?: BeforeSend, dispatch?: Dispatch): Promise<T> {
+    if (dispatch?.receipt && !receipts.has(name)) throw new Refusal("invalid_request")
     const start = session()
     const input = snapshot(args)
     const tool = (await tools()).find(item => item.name === name)
@@ -208,8 +211,8 @@ export function Contract(blueprint: Blueprint, transport: ReturnType<typeof Tran
       throw new Refusal("invalid_response")
     }
     try {
-      const result = await transport.rpc("tools/call", { name, arguments: input }, key, beforeSend)
-      if (start !== session()) throw new Refusal("signed_out")
+      const result = await transport.rpc("tools/call", { name, arguments: input }, key, beforeSend, dispatch)
+      if (!dispatch?.receipt && start !== session()) throw new Refusal("signed_out")
       return unpack(result) as T
     } catch (error) {
       const problem = refusal(error)

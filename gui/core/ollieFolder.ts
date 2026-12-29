@@ -66,6 +66,14 @@ def publish(temp, file):
 
 settings = path("settings")
 icp = path("icp")
+preference = "learningEnabled" if spec.get("optOut") else "tickCadence" if spec.get("pause") else None
+disabled = False if spec.get("optOut") else 0
+
+def saved_preference(data):
+    value = data["sessions"][spec["session"]]
+    if data["version"] != 1 or not isinstance(value["channel"], dict) or type(value["learningEnabled"]) is not bool:
+        sys.exit(1)
+    return value
 
 def recover():
     before = load(settings)
@@ -95,11 +103,15 @@ def discard(temp):
 check_folder()
 check_deadline()
 if spec.get("verify"):
-    recover()
+    if any(update["name"] == "settings" for update in spec["verify"]):
+        recover()
     versions = {}
     for update in spec["verify"]:
         actual = load(path(update["name"]))
         if actual != update["write"]:
+            if preference and update["name"] == "settings" and saved_preference(json.loads(actual))[preference] == disabled:
+                print(json.dumps(dict(merged=True)))
+                sys.exit(0)
             sys.exit(1)
         versions[update["name"]] = digest(actual)
     print(json.dumps(dict(versions=versions)))
@@ -133,13 +145,24 @@ versions = {}
 originals = {}
 staged = {}
 prepared = None
+merged = False
 try:
+    if preference:
+        recover()
     for update in spec["updates"]:
         name = update["name"]
         file = path(name)
         before = load(file)
-        if file in originals or digest(before) != update["version"]:
+        if file in originals:
             sys.exit(1)
+        if digest(before) != update["version"]:
+            if not preference or file != settings:
+                print(json.dumps(dict(conflict=True)))
+                sys.exit(0)
+            data = json.loads(before)
+            saved_preference(data)[preference] = disabled
+            update["write"] = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            merged = True
         originals[file] = before
         if before != update["write"]:
             staged[file] = stage(file, update["write"])
@@ -163,7 +186,7 @@ finally:
     for temp in [*staged.values(), prepared]:
         if temp:
             discard(temp)
-print(json.dumps(dict(versions=versions)))
+print(json.dumps(dict(versions=versions, merged=merged)))
 `
 
 const writes = {
@@ -171,6 +194,7 @@ const writes = {
   icp: new Map<string, Promise<void>>(),
   queue: new Map<string, Promise<void>>(),
 }
+const failedOptOut = new Set<string>()
 
 export function pendingTargeting(directory: string) {
   return writes.icp.get(directory)
@@ -179,6 +203,7 @@ export function pendingTargeting(directory: string) {
 export function OllieFolder(process: ProcessService, directory: string, session: string, current: () => boolean,
     validate: (value: Files[keyof Files], kind: keyof Files) => boolean, legacy?: string) {
   const saved = new Map<keyof Files, { version: string; sessions: Record<string, unknown> }>()
+  const preference = JSON.stringify([directory, session, legacy])
   let identity: string[] | undefined
   let writing = Promise.resolve()
   function check() {
@@ -242,13 +267,16 @@ export function OllieFolder(process: ProcessService, directory: string, session:
     active.set(directory, pending)
   }
   function commit(entries: [keyof Files, Files[keyof Files]][],
-      { deadline, reserved, pause, verify }: { deadline?: number; reserved?: boolean; pause?: boolean; verify?: () => void } = {}) {
+      { deadline, reserved, pause, verify, optOut }: {
+        deadline?: number; reserved?: boolean; pause?: boolean; verify?: () => void; optOut?: boolean
+      } = {}) {
     const copies: typeof entries = JSON.parse(JSON.stringify(entries))
     const result = writing.then(async () => {
       if (!reserved && !current()) {
         if (copies.length === 1 && copies[0][0] === "queue") return "cancelled" as const
         throw new Error("Session changed")
       }
+      if (optOut) failedOptOut.add(preference)
       try { verify?.() } catch (error) {
         if (copies.length === 1 && copies[0][0] === "queue") return "cancelled" as const
         throw error
@@ -276,20 +304,31 @@ export function OllieFolder(process: ProcessService, directory: string, session:
       })
       if (deadline !== undefined && Date.now() >= deadline) throw new Error("Targeting request expired")
       let result
+      let recovered = false
       try {
-        result = await run({ updates, session, deadline })
+        result = await run({ updates, session, deadline, optOut, pause })
       } catch (error) {
-        if (!next.has("settings")) throw error
+        if (!next.has("settings") && !next.has("queue")) throw error
       }
-      if (next.has("settings") && (!result?.versions || (deadline !== undefined && Date.now() >= deadline))) {
-        result = await run({ verify: updates })
+      if (result?.conflict) throw new Error("Saved data changed. Reload before continuing.")
+      if (!result?.versions || (deadline !== undefined && Date.now() >= deadline)) {
+        result = await run({ verify: updates, session, optOut, pause })
+        recovered = true
+      }
+      if ((optOut || pause) && result?.merged) {
+        if (optOut) failedOptOut.delete(preference)
+        return "reload" as const
       }
       const versions = result?.versions
       for (const name of next.keys()) {
         if (typeof versions?.[name] !== "string" || !/^[0-9a-f]{64}$/.test(versions[name])) throw new Error("Invalid saved data")
       }
       for (const [name, sessions] of next) saved.set(name, { version: versions[name], sessions })
+      if (optOut || (next.get("settings")?.[session] as Files["settings"] | undefined)?.learningEnabled === false) {
+        failedOptOut.delete(preference)
+      }
       if (!next.has("queue")) check()
+      else if (recovered) return "unacknowledged" as const
     })
     writing = result.then(() => {}, () => {})
     for (const [name] of copies) track(name, writing)
@@ -297,24 +336,25 @@ export function OllieFolder(process: ProcessService, directory: string, session:
   }
   function finishSettlement(schedule: (save: SaveQueue) => Promise<void>) {
     check()
-    const result = schedule(queue => commit([["queue", queue]], { reserved: true }))
+    const result = schedule(async queue => { await commit([["queue", queue]], { reserved: true }) })
     track("queue", result)
     return result
   }
   function optOut(settings: Files["settings"]) {
     check()
     if (settings.learningEnabled !== false) throw new Error("Invalid saved data")
-    return commit([["settings", settings]], { reserved: true })
+    return commit([["settings", settings]], { reserved: true, optOut: true })
   }
   function pauseTicks(settings: Files["settings"]) {
     check()
     return commit([["settings", settings]], { reserved: true, pause: true })
   }
-  function write<K extends keyof Files>(name: K, value: Files[K], verify?: () => void) {
-    return commit([[name, value]], { verify })
+  async function write<K extends keyof Files>(name: K, value: Files[K], verify?: () => void) {
+    const outcome = await commit([[name, value]], { verify })
+    if (outcome !== "reload") return outcome
   }
   function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>, deadline: number, verify?: () => void) {
     return commit([["settings", settings], ["icp", icp]], { deadline: deadline - 1000, verify })
   }
-  return { read, write, saveTargeting, finishSettlement, optOut, pauseTicks }
+  return { read, write, saveTargeting, finishSettlement, optOut, pauseTicks, optOutFailed: () => failedOptOut.has(preference) }
 }

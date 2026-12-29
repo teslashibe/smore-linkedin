@@ -80,10 +80,11 @@ export interface Tool {
 }
 
 export type BeforeSend = (retry: boolean) => Promise<void>
+export type Dispatch = { start(): void; unauthorized?(): void; receipt?: true }
 
 export interface Contract {
   tools(refresh?: boolean): Promise<readonly Tool[]>
-  call<T>(name: string, args: Record<string, unknown>, key?: string, beforeSend?: BeforeSend): Promise<T>
+  call<T>(name: string, args: Record<string, unknown>, key?: string, beforeSend?: BeforeSend, dispatch?: Dispatch): Promise<T>
 }
 
 export interface Adapter {
@@ -133,7 +134,7 @@ export interface Session {
   readonly revision: number
   readonly scopes: readonly string[]
   readonly workspace: string
-  post(request: RpcRequest, key?: string, current?: () => boolean, beforeSend?: BeforeSend): Promise<Result>
+  post(request: RpcRequest, key?: string, current?: () => boolean, beforeSend?: BeforeSend, dispatch?: Dispatch): Promise<Result>
 }
 
 export type Failure = "missing_scope" | "insufficient_scope" | "account_forbidden" | "credits_exhausted" | "charge_pending" |

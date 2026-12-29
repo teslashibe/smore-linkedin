@@ -1,6 +1,6 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
-import type { BeforeSend, Blueprint, Contract as API, Teammate } from "./types"
+import type { BeforeSend, Blueprint, Contract as API, Dispatch, Teammate } from "./types"
 import { Grant, loopback, origin, type CampAccount } from "./grant"
 import { Transport } from "./transport"
 import { Contract, Refusal } from "./contract"
@@ -11,7 +11,7 @@ import { Voice } from "./voice"
 import { Settings, allowed } from "./settings"
 import { Tokens, tokens } from "./tokens"
 import { Relay, type Target } from "./chat"
-import { blank, blockedReply, pendingReply, QueueStore, sameSender, text, validFile, type Files, type ICP } from "./queue"
+import { blank, blockedReply, LocalQueues, pendingReply, QueueStore, sameSender, text, validFile, type Files, type ICP } from "./queue"
 import { Approvals } from "./review"
 import { LinkedInView } from "./linkedInView"
 import type { Action, Filter, Panel, SenderChoice, Tab } from "./panel"
@@ -56,8 +56,9 @@ function teammate(ctx: WindowContext, descriptor: Teammate) {
 type Auth = ReturnType<typeof Grant>
 type Accounts = { connect_url: string; connections: SenderChoice[] }
 type Location = { directory: string; id: string; member?: () => boolean }
+const localOptOut = new Set<string>()
 
-function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location: Location, current: () => boolean,
+function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location: Location, localQueues: ReturnType<typeof LocalQueues>, current: () => boolean,
                  refresh: () => void, reload: () => void) {
   const layout = ctx.GetService("Layout")
   const dialog = ctx.GetService("Dialog")
@@ -72,6 +73,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const validate = (value: Files[keyof Files], kind: keyof Files) => validFile(value, kind, citedSignal)
   const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate, legacy) : undefined
   const standalone = !member && !auth.camp ? Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate) : undefined
+  const local = standalone && localQueues(key, ready, () => standalone.read("queue", blank()), (q, verify) => standalone.write("queue", q, verify))
   const disk = member ?? standalone
   const api = watch(Contract(blueprint, Transport(auth, current)))
   const settings = Settings(blueprint)
@@ -94,10 +96,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   let connections = new Map<string, Connection | undefined>()
   let writing = false
   let disposed = false
-  const queue = QueueStore(async (q, verify) => {
-    if (!disk) throw new Refusal("connection_required")
-    return disk.write("queue", q, verify)
-  }, ready, redraw, member?.finishSettlement)
+  const queue = QueueStore(local?.save ?? (async (q, verify) => {
+    if (!member) throw new Refusal("connection_required")
+    return member.write("queue", q, verify)
+  }), ready, redraw, member?.finishSettlement ?? local?.finishSettlement)
   function redraw() {
     if (!current() || disposed) return
     const id = state.sender?.connection_id
@@ -174,13 +176,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   function watch(client: API): API {
     return {
       tools: client.tools,
-      async call<T>(name: string, input: Record<string, unknown>, key?: string, beforeSend?: BeforeSend) {
-        if (name !== "smore_list_linkedin_connections") return client.call<T>(name, input, key, beforeSend)
+      async call<T>(name: string, input: Record<string, unknown>, key?: string, beforeSend?: BeforeSend, dispatch?: Dispatch) {
+        if (name !== "smore_list_linkedin_connections") return client.call<T>(name, input, key, beforeSend, dispatch)
         let order = 0
-        const value = await client.call<T>(name, input, key, async retry => {
-          if (beforeSend) await beforeSend(retry)
-          order = ++requested
-        })
+        const value = await client.call<T>(name, input, key, beforeSend, { start() { order = ++requested } })
         if (!ready() || order < observed) return value
         observed = order
         const latest = new Map<string, Connection | undefined>()
@@ -304,15 +303,27 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   async function persistSettings(next: Files["settings"], optOut = false, verify?: () => void) {
     if (!ready() || !disk || !queue.available) throw new Refusal("signed_out")
     const cadence = settings.tickCadence
-    if (member && optOut) await member.optOut(next)
-    else await disk.write("settings", next, verify)
+    if (member && optOut) {
+      if (await member.optOut(next) === "reload") {
+        if (ready()) reload()
+        return
+      }
+    }
+    else {
+      if (optOut) localOptOut.add(key)
+      await disk.write("settings", next, verify)
+      if (standalone) localOptOut.delete(key)
+    }
     if (!ready()) return
     Object.assign(settings, next, { tickCadence: cadence === settings.tickCadence ? next.tickCadence : settings.tickCadence })
     tick.schedule()
   }
   async function pauseTicks() {
     if (!ready() || !disk || !queue.available) return
-    if (member) return member.pauseTicks(settings)
+    if (member) {
+      if (await member.pauseTicks(settings) === "reload" && ready()) reload()
+      return
+    }
     return standalone?.write("settings", settings, undefined, latest => ({ ...latest, tickCadence: 0 }))
   }
   function problem(error: unknown) {
@@ -361,7 +372,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const accounts = await readAccounts()
     if (!ready() || writing || previous !== state.sender) return
     choose(accounts)
-    await refreshSender(before)
+    await refreshSender(previous?.member_urn === accounts.chosen?.member_urn ? before : inboxVersion)
   }
   const tick = Tick(api, { async discover() {
     if (!state.review && !state.recording && !writing) await synchronize()
@@ -374,10 +385,15 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       if (!disk) return await synchronize()
       const saved = await disk.read("settings", settings)
       Object.assign(settings, Settings(blueprint, saved))
+      if (standalone && !settings.learningEnabled) localOptOut.delete(key)
+      if ((member?.optOutFailed() || (standalone && localOptOut.has(key))) && settings.learningEnabled) {
+        settings.learningEnabled = false
+        state.message = "Couldn’t save your opt-out. Learning is off here. Check your saved preferences before continuing."
+      }
       if (text(saved.channel.sender)) settings.channel.sender = saved.channel.sender
       const icp = await disk.read("icp", null)
       if (icp && !settings.channel.sender) settings.channel.sender = icp.connection_id
-      queue.start(await disk.read("queue", blank()))
+      queue.start(await (local ? local.load() : disk.read("queue", blank())))
       tick.schedule()
       await tick.now()
     } catch (e) { problem(e) }
@@ -410,12 +426,23 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     } finally { writing = false; state.busy = false; redraw() }
   }
   async function openThread(row: Conversation) {
+    const verify = inboxSender(row.sender_urn)
     const thread = await readThread(api, row)
-    if (row.sender_urn !== state.sender?.member_urn) throw new Refusal("connection_required")
+    verify()
     clearSelection()
     state.selected = row
     state.thread = thread
     replyAnchor = { name: conversationName(row), message: thread.messages.at(-1) }
+  }
+  function inboxSender(member: string) {
+    const sender = state.sender
+    const before = senderRevision
+    if (!sender || sender.member_urn !== member) throw new Refusal("connection_required")
+    const verify = guardSender(sender)
+    return () => {
+      verify()
+      if (before !== senderRevision) throw new Refusal("connection_required")
+    }
   }
   async function perform(action: Action, id?: string) {
     if (action === "reload") return reload()
@@ -511,16 +538,20 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       return
     }
     if (action === "mark" && state.selected && (id === "done" || id === "waiting_on_us")) {
+      const verify = inboxSender(state.selected.sender_urn)
       const row = await markConversation(api, state.selected, id)
+      verify()
       inboxVersion++
       state.conversations = state.conversations.map(c => conversationKey(c) === conversationKey(row) ? row : c)
       state.selected = row
       return
     }
     if (action === "refresh" && state.sender) {
+      const verify = inboxSender(state.sender.member_urn)
       inboxVersion++
       state.thread = undefined
       const result = await refreshInbox(api, state.sender)
+      verify()
       inboxVersion++
       state.conversations = result.conversations
       state.message = result.notice
@@ -529,6 +560,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
         const next = state.conversations.find(c => conversationKey(c) === conversationKey(selected) && c.recipient_urn === selected.recipient_urn)
         if (!next) return clearSelection()
         const thread = await readThread(api, next)
+        verify()
         const anchor = thread.messages.at(-1)
         const name = conversationName(next)
         if (name !== replyAnchor?.name || !sameMessage(anchor, replyAnchor.message) ||
@@ -634,6 +666,7 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
       } catch { return null }
     }
     let active: ReturnType<typeof session> | undefined
+    const localQueues = LocalQueues()
     let loading: Promise<void> | undefined
     let owner: Location | undefined
     let relay: ReturnType<typeof Relay> | undefined
@@ -697,7 +730,7 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
           if (local === gate) return !now && auth.phase !== "ready"
           return !!now && now.id === local.id && now.directory === local.directory && now.serverId === "local"
         }
-        active = session(ctx, blueprint, auth, local, current, redraw, () => route(true))
+        active = session(ctx, blueprint, auth, local, localQueues, current, redraw, () => route(true))
         loading = active.load()
       }
       redraw()

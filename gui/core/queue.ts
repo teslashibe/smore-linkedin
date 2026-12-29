@@ -187,8 +187,69 @@ export function releaseUnsent(q: Queue, key: string) {
   q.enrollments = q.enrollments.filter(e => e.key !== key)
 }
 
-export type SaveQueue = (q: Queue, verify?: () => void) => Promise<void | "cancelled">
-type Edit = (q: Queue) => void
+export type SaveQueue = (q: Queue, verify?: () => void) => Promise<void | "cancelled" | "unacknowledged">
+export type Edit = (q: Queue) => void
+export type Settle = (edit: Edit) => Promise<void>
+
+export function LocalQueues() {
+  const saving = new Map<string, Promise<void>>()
+  const pending = new Map<string, { before: string; after: Queue }[]>()
+  return (key: string, current: () => boolean, read: () => Promise<Queue>, write: SaveQueue) => {
+    let version = ""
+    async function load() {
+      await saving.get(key)
+      let value = await read()
+      version = JSON.stringify(value)
+      for (const change of pending.get(key) ?? []) {
+        if (version !== change.before) continue
+        await write(change.after)
+        value = change.after
+        version = JSON.stringify(value)
+      }
+      if (current()) pending.delete(key)
+      return value
+    }
+    async function save(q: Queue, verify?: () => void) {
+      const expected = JSON.stringify(q)
+      let attempted = false
+      try {
+        await write(q, () => { verify?.(); attempted = true })
+      } catch (error) {
+        if (!attempted) throw error
+        if (current()) {
+          try { if (JSON.stringify(await read()) !== expected) throw error }
+          catch (failure) { if (current()) throw failure }
+        }
+        version = expected
+        return "unacknowledged" as const
+      }
+      version = expected
+    }
+    function finishSettlement(schedule: (save: SaveQueue) => Promise<void>) {
+      if (!current()) throw locked()
+      const result = schedule(async q => {
+        const before = version
+        if (current()) {
+          try {
+            const result = await save(q)
+            if (current() || !result) return result
+          }
+          catch (error) { if (current()) throw error }
+        }
+        const changes = pending.get(key) ?? []
+        changes.push({ before, after: q })
+        pending.set(key, changes)
+        version = JSON.stringify(q)
+      })
+      const done = Promise.all([saving.get(key), result.catch(() => {})]).then(() => {
+        if (saving.get(key) === done) saving.delete(key)
+      })
+      saving.set(key, done)
+      return result
+    }
+    return { load, save, finishSettlement }
+  }
+}
 
 export function QueueStore(write: SaveQueue, current: () => boolean, changed: () => void,
     finish?: (schedule: (save: SaveQueue) => Promise<void>) => Promise<void>) {
@@ -198,7 +259,7 @@ export function QueueStore(write: SaveQueue, current: () => boolean, changed: ()
   function ready(reserved = false) {
     if (!available || (!reserved && !current())) throw new Error("Reload this workspace to check saved approvals.")
   }
-  function schedule(edit: Edit, reserved?: SaveQueue, verify?: () => void) {
+  function schedule(edit: Edit, reserved?: SaveQueue, verify?: () => void, committed?: () => void) {
     const result = writing.then(async () => {
       ready(!!reserved)
       verify?.()
@@ -213,15 +274,23 @@ export function QueueStore(write: SaveQueue, current: () => boolean, changed: ()
       }
       if (outcome === "cancelled") throw locked()
       queue = copy
+      committed?.()
       ready()
       changed()
+      if (committed && outcome === "unacknowledged") throw locked()
       verify?.()
     })
     writing = result.catch(() => {})
     return result
   }
-  function update(edit: Edit, verify?: () => void) { return schedule(edit, undefined, verify) }
-  function settle(edit: Edit) { return finish ? finish(save => schedule(edit, save)) : update(edit) }
-  return { get value() { return queue }, get available() { return available }, update, settle,
+  function update(edit: Edit, verify?: () => void, committed?: () => void) { return schedule(edit, undefined, verify, committed) }
+  async function reserve<T>(work: (settle: Settle) => Promise<T>) {
+    if (!finish) return work(update)
+    let result!: T
+    await finish(async save => { result = await work(edit => schedule(edit, save)) })
+    return result
+  }
+  function settle(edit: Edit) { return reserve(save => save(edit)) }
+  return { get value() { return queue }, get available() { return available }, update, reserve, settle,
     start(q: Queue) { if (available || !current()) throw locked(); queue = q; available = true } }
 }

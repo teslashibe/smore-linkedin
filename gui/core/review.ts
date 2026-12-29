@@ -1,20 +1,47 @@
 import { applySequence, readSender, reconcileEnrollment, reconcileSequence, reviewEnrollment, reviewSequence, submitEnrollment, type Sender } from "../adapter"
 import { classifyRefusal, conversationName, dispatchReply, listConversations, pollReply, reviewReply, sameMessage } from "../inbox"
 import { Refusal } from "./contract"
-import type { Contract, Receipt } from "./types"
-import { lockActivation, lockReply, lockRows, pendingReply, record, releaseUnsent, settleRows, type Activation, type Card, type QueueStore, type Reply } from "./queue"
+import type { Contract, Dispatch, Receipt } from "./types"
+import { lockActivation, lockReply, lockRows, pendingReply, record, releaseUnsent, settleRows, type Activation, type Card, type Edit, type QueueStore, type Reply, type Settle } from "./queue"
 import { noPersonalMessage, policySummary, sequenceSummary, type Panel } from "./panel"
 
 export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof QueueStore>, random: () => string,
     revision: () => number | undefined, decide: (title: string, exact: string, accept: string, notice: string) => Promise<boolean>,
     availability: () => number, verifyLearning: () => Promise<void>) {
   const updated = () => new Error("The sender or approval changed. Review it again.")
+  type Lock = (key: string, edit: Edit) => Promise<void>
+  function submission<T>(verify: () => void, work: (lock: Lock, save: Settle, dispatch: Dispatch) => Promise<T>) {
+    return store.reserve(async settle => {
+      let key: string | undefined
+      let sent = false
+      const lock: Lock = (id, edit) => store.update(edit, undefined, () => { key = id; sent = false })
+      const dispatch: Dispatch = {
+        receipt: true,
+        start() {
+          if (!key || sent) throw updated()
+          verify()
+          sent = true
+        },
+        unauthorized() { sent = false },
+      }
+      const save = (edit: Edit) => {
+        if (!sent) throw new Refusal("approval_changed")
+        return settle(edit)
+      }
+      try { return await work(lock, save, dispatch) }
+      finally {
+        const unsent = key
+        if (unsent && !sent) await settle(q => releaseUnsent(q, unsent))
+      }
+    })
+  }
   function approval(sender: Sender, unchanged = () => true) {
     const before = revision()
     const version = availability()
     const enabled = panel.settings.learningEnabled && panel.sender?.confirmed_linkedin_sends_count !== undefined
     const eligible = () => enabled && version === availability() && panel.settings.learningEnabled &&
       panel.sender?.confirmed_linkedin_sends_count !== undefined
+    let personalRequest = false
     function active(account = sender) {
       if (before === undefined || before !== revision() || !store.available || !unchanged() ||
           account.connection_id !== sender.connection_id || account.member_urn !== sender.member_urn ||
@@ -26,8 +53,9 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       active(latest.sender)
       return latest.learningAvailable
     }
-    async function beforeSend(key: string, retry: boolean, personal: boolean) {
+    async function beforeSend(retry: boolean, personal: boolean) {
       try {
+        personalRequest = personal
         active()
         if (retry) {
           const available = await verify()
@@ -39,12 +67,15 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
         }
         active()
       } catch {
-        await store.settle(q => releaseUnsent(q, key))
         throw new Refusal("approval_changed")
       }
     }
     active()
-    return { active, verify, beforeSend, enabled, eligible }
+    function start() {
+      active()
+      if (personalRequest && !eligible()) throw updated()
+    }
+    return { active, verify, beforeSend, enabled, eligible, start }
   }
   const keys = () => `li:${random()}`
   const consent = (enabled: boolean) => enabled ? "Use the exact text for learning only after confirmed delivery." : "Learning is off."
@@ -52,7 +83,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
   async function enroll(cards: Card[]) {
     const sender = panel.sender
     if (!sender || !cards.length || cards.some(c => c.state !== "new" || c.connection_id !== sender.connection_id)) throw updated()
-    const { active, beforeSend, enabled, eligible } = approval(sender)
+    const { active, beforeSend, enabled, eligible, start } = approval(sender)
     const id = sender.connection_id
     const review = await reviewEnrollment(api, id, cards, { learning: enabled })
     active(review.sender)
@@ -82,15 +113,15 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     if (!await decide("Review & enroll", exact, `Enroll ${review.rows.length}`, consent(review.learning && eligible()))) return
     active()
     if (enabled) await verifyLearning()
-    const results = await submitEnrollment(api, review, keys(), async (key, request) => {
+    const results = await submission(start, (lock, save, dispatch) => submitEnrollment(api, review, keys(), async (key, request) => {
       const personal = Array.isArray(request.rows) && request.rows.some(row => record(row) && row.voice_confirmation === true)
       if (personal) await verifyLearning()
-      await store.update(q => {
+      await lock(key, q => {
         active()
         if (personal && !eligible()) throw updated()
         lockRows(q, key, request, review.sender.member_urn)
       })
-    }, (key, rows) => store.settle(q => settleRows(q, key, rows)), eligible, beforeSend)
+    }, (key, rows) => save(q => settleRows(q, key, rows)), eligible, (_, retry, personal) => beforeSend(retry, personal), dispatch))
     if (review.skipped.length) {
       const skip = new Set(review.skipped.map(c => c.row_id))
       await store.update(q => {
@@ -116,20 +147,22 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
       "S’more schedules the approved steps, keeps account exceptions and stops on reply.")) return
     active()
     const key = keys()
-    const result = await applySequence(api, review, key, (id, request) => store.update(q => {
-      active()
-      lockActivation(q, card, id, request)
-    }), retry => beforeSend(key, retry, false))
-    await store.settle(q => {
-      const entry = q.activations.find(a => a.key === key)
-      if (!entry || entry.state !== "checking") throw updated()
-      Object.assign(entry, result)
+    await submission(active, async (lock, save, dispatch) => {
+      const result = await applySequence(api, review, key, (id, request) => lock(id, q => {
+        active()
+        lockActivation(q, card, id, request)
+      }), retry => beforeSend(retry, false), dispatch)
+      await save(q => {
+        const entry = q.activations.find(a => a.key === key)
+        if (!entry || entry.state !== "checking") throw updated()
+        Object.assign(entry, result)
+      })
+      panel.message = result.detail
     })
-    panel.message = result.detail
   }
 
-  async function settle(key: string, receipt: Receipt) {
-    await store.settle(q => {
+  async function settle(save: Settle, key: string, receipt: Receipt) {
+    await save(q => {
       const reply = q.replies.find(r => r.key === key)
       if (!reply || ["sent", "blocked"].includes(reply.receipt.state) ||
           (reply.receipt.runId && reply.receipt.runId !== receipt.runId) ||
@@ -144,9 +177,12 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     if (!receipt.receiptId || ["sent", "blocked"].includes(receipt.state) || polling.has(key)) return
     polling.add(key)
     try {
-      const result = await pollReply(api, receipt.receiptId, args, receipt.runId)
-      await settle(key, result)
-      return result
+      const id = receipt.receiptId
+      return await store.reserve(async save => {
+        const result = await pollReply(api, id, args, receipt.runId, { start() {}, receipt: true })
+        await settle(save, key, result)
+        return result
+      })
     } finally { polling.delete(key) }
   }
 
@@ -154,7 +190,7 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     const { selected, thread, sender } = panel
     if (!selected || !thread || !sender || pendingReply(store.value, sender.connection_id, thread.conversation_urn)) throw updated()
     const preview = reviewReply(sender, thread, panel.reply.Text())
-    const { active, verify, beforeSend, enabled, eligible } = approval(sender, () =>
+    const { active, verify, beforeSend, enabled, eligible, start } = approval(sender, () =>
       thread === panel.thread && preview.body === panel.reply.Text() && selected === panel.selected)
     if (enabled) await verifyLearning()
     const optedIn = enabled && await verify() && eligible()
@@ -183,24 +219,27 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     }
     const key = keys()
     if (args.voice_confirmation) await verifyLearning()
-    await store.update(q => {
-      active()
-      if (args.voice_confirmation && !eligible()) throw updated()
-      lockReply(q, key, args)
-    })
-    let result: Receipt
-    try {
-      result = await dispatchReply(api, args, key, retry => beforeSend(key, retry, !!args.voice_confirmation))
-    } catch (e) {
-      if (e instanceof Refusal && (e.code === "conversation_changed" || e.code === "activity_conflict")) {
-        panel.thread = undefined
-        panel.reply.SetText("")
+    let result = await submission(start, async (lock, save, dispatch) => {
+      await lock(key, q => {
+        active()
+        if (args.voice_confirmation && !eligible()) throw updated()
+        lockReply(q, key, args)
+      })
+      let receipt: Receipt
+      try {
+        receipt = await dispatchReply(api, args, key, retry => beforeSend(retry, !!args.voice_confirmation), dispatch)
+      } catch (e) {
+        if (e instanceof Refusal && (e.code === "conversation_changed" || e.code === "activity_conflict")) {
+          panel.thread = undefined
+          panel.reply.SetText("")
+        }
+        const detail = classifyRefusal(e)
+        if (detail) await settle(save, key, { state: "blocked", detail })
+        throw e
       }
-      const detail = classifyRefusal(e)
-      if (detail) await settle(key, { state: "blocked", detail })
-      throw e
-    }
-    await settle(key, result)
+      await settle(save, key, receipt)
+      return receipt
+    })
     panel.reply.SetText("")
     const pending = store.value.replies.find(r => r.key === key)
     if (pending?.receipt.receiptId) result = await poll(pending) ?? result

@@ -1,4 +1,4 @@
-import type { BeforeSend, Blueprint, Phase, Result, RpcRequest } from "./types"
+import type { BeforeSend, Blueprint, Dispatch, Phase, Result, RpcRequest } from "./types"
 
 const production = "https://app.makesmores.com"
 const random = /^[A-Za-z0-9_-]{43}$/
@@ -386,7 +386,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
     }
   }
 
-  async function post(request: RpcRequest, idempotency?: string, active = () => true, beforeSend?: BeforeSend): Promise<Result> {
+  async function post(request: RpcRequest, idempotency?: string, active = () => true, beforeSend?: BeforeSend, dispatch?: Dispatch): Promise<Result> {
     if (!active() || !aligned() || !credential?.workspace || (phase !== "ready" && request.method !== "tools/list")) return { status: 401 }
     const attempt = revision
     let used = credential
@@ -397,14 +397,17 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
       }
       if (!active() || !aligned() || !credential || attempt !== revision) return { status: 401 }
       used = credential
-      return http.FetchAsync({
+      try { dispatch?.start() } catch (withheld) { return { status: 0, withheld } }
+      const answer = await http.FetchAsync({
         url: resource, method: "POST", timeout: 30, json: request,
         headers: { Authorization: `Bearer ${used.access}`, "X-Workspace-ID": used.workspace,
           Accept: "application/json, text/event-stream", ...(idempotency ? { "Idempotency-Key": idempotency } : {}) },
       }).catch(() => ({ status: 0 }))
+      if (answer.status === 401) dispatch?.unauthorized?.()
+      return answer
     }
     let result = await send(false)
-    if (!active() || !aligned() || attempt !== revision) return { status: 401 }
+    if (!active() || !aligned() || attempt !== revision) return dispatch?.receipt ? result : { status: 401 }
     if (result.status === 401 && phase === "ready") {
       if (used === credential) {
         refresh ??= renew(used).finally(() => { if (attempt === revision) refresh = undefined })
@@ -414,7 +417,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
       result = await send(true)
       if (result.status === 401 && active() && attempt === revision) await expire()
     }
-    return active() && aligned() && attempt === revision ? result : { status: 401 }
+    return dispatch?.receipt || (active() && aligned() && attempt === revision) ? result : { status: 401 }
   }
 
   async function signOut() {

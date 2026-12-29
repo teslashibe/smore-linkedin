@@ -1,4 +1,4 @@
-import type { BeforeSend, Contract, Receipt } from "./core/types"
+import type { BeforeSend, Contract, Dispatch, Receipt } from "./core/types"
 
 export const inboxFilters = ["Waiting on you", "All", "Done"] as const
 export type InboxFilter = typeof inboxFilters[number]
@@ -232,7 +232,7 @@ function validAnchor(inbound: unknown, additional: unknown, anchor: unknown) {
   return additional === undefined && anchor === undefined && nonblank(inbound)
 }
 
-export async function dispatchReply(api: Contract, args: ReplyArgs, key: string, beforeSend?: BeforeSend): Promise<Receipt> {
+export async function dispatchReply(api: Contract, args: ReplyArgs, key: string, beforeSend?: BeforeSend, dispatch?: Dispatch): Promise<Receipt> {
   if (!nonblank(key) || !/^[A-Za-z0-9._:-]{1,128}$/.test(key)) throw new Error("Save the approval before sending.")
   checkBody(args.body)
   if (Object.keys(args).some(field => !replyFields.has(field)) || !nonblank(args.connection_id) || !nonblank(args.conversation_urn) ||
@@ -241,16 +241,16 @@ export async function dispatchReply(api: Contract, args: ReplyArgs, key: string,
     throw new Error("Review the message and its conversation again.")
   }
   const result = await api.call<{ reply_id: string; run_id: string }>("smore_submit_linkedin_message",
-    { ...args, idempotency_key: key }, key, beforeSend)
+    { ...args, idempotency_key: key }, key, beforeSend, dispatch)
   if (!nonblank(result?.reply_id)) return { state: "checking", detail: uncertain }
   if (!nonblank(result.run_id)) return { state: "checking", receiptId: result.reply_id, detail: uncertain }
   return { state: "queued", receiptId: result.reply_id, runId: result.run_id }
 }
 
-export async function pollReply(api: Contract, receiptId: string, args?: ReplyArgs, expectedRunId?: string): Promise<Receipt> {
+export async function pollReply(api: Contract, receiptId: string, args?: ReplyArgs, expectedRunId?: string, dispatch?: Dispatch): Promise<Receipt> {
   if (!nonblank(receiptId)) return { state: "checking", detail: uncertain }
   const result = await api.call<{ reply_id: string; delivery: string; run_id: string; conversation_urn: string; expected_inbound_urn: string }>(
-    "smore_get_linkedin_reply", { reply_id: receiptId })
+    "smore_get_linkedin_reply", { reply_id: receiptId }, undefined, undefined, dispatch)
   const checking: Receipt = { state: "checking", receiptId, runId: expectedRunId, detail: uncertain }
   if (result?.reply_id !== receiptId || !nonblank(result.conversation_urn) || typeof result.expected_inbound_urn !== "string" ||
       (expectedRunId !== undefined && expectedRunId !== result.run_id) ||
