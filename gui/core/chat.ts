@@ -18,7 +18,10 @@ interface Channel {
 export interface Target {
   queue: ReturnType<typeof QueueStore>
   saveICP(input: ICP, api: Contract, deadline: number): Promise<void>
+  watch(client: Contract): Contract
   refreshCount(): Promise<number | undefined>
+  verifyLearning(): Promise<void>
+  eligibility(): number
   sender(): (Sender & { confirmed_linkedin_sends_count?: number }) | undefined
   drafts: Map<string, PendingDraft>
   settings: Settings
@@ -82,9 +85,11 @@ async function suggestion(api: Contract, local: Target, pending: PendingDraft, u
       try {
         if (pending.threshold !== undefined) {
           await local.refreshCount()
+          await local.verifyLearning()
           verifyDraft(local, pending)
         }
         writing = await api.call<Writing>("smore_get_draft", { draft_id: id })
+        if (pending.threshold !== undefined) await local.verifyLearning()
       }
       finally { pending.reading = false }
       verifyDraft(local, pending)
@@ -130,17 +135,23 @@ async function draft(api: Contract, args: Input, local: Target, resume: boolean)
   if (!text(input.idempotency_key) || (input.type !== "invite" && input.type !== "message")) throw new Refusal("invalid_request")
   const drafts = local.drafts
   const threshold = local.settings.learningThreshold
+  const eligibility = local.eligibility()
   if (local.settings.learningEnabled && sender && (sender.confirmed_linkedin_sends_count ?? 0) >= threshold) {
     const count = await local.refreshCount()
+    await local.verifyLearning()
     if (drafts !== local.drafts || !local.settings.learningEnabled || threshold !== local.settings.learningThreshold) {
       throw new Refusal("account_forbidden")
     }
-    if (count !== undefined && count >= threshold) {
+    if (count !== undefined && count >= threshold && eligibility === local.eligibility()) {
       input.sender_urn = sender.member_urn
       input.learning_threshold = threshold
     }
   }
   const initial = await api.call<Writing>("smore_draft_linkedin_message", input, input.idempotency_key)
+  if (input.learning_threshold !== undefined) {
+    await local.verifyLearning()
+    if (eligibility !== local.eligibility()) throw new Refusal("account_forbidden")
+  }
   if (!text(initial?.draft_id) || drafts !== local.drafts) throw new Refusal("invalid_response")
   const pending = { id: initial.draft_id, type: input.type, state: initial.state, after: 0,
     threshold: typeof input.learning_threshold === "number" ? input.learning_threshold : undefined }
@@ -149,7 +160,7 @@ async function draft(api: Contract, args: Input, local: Target, resume: boolean)
 }
 
 export function Relay(ctx: WindowContext, workspaceId: string, client: Contract, current: () => boolean,
-    target: (directory: string, sessionId: string, valid: () => boolean) => Promise<Target | undefined>,
+    target: (directory: string, sessionId: string, valid: () => boolean, discovery: boolean) => Promise<Target | undefined>,
     detached: () => void, campProfile?: string) {
   const contracts = ctx.GetService("Contracts")
   const camp = contracts.Use<Channel>("camp.smore.mcp")
@@ -184,7 +195,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       evidence = Evidence()
       previewPerson = ""
     }
-    const local = await target(directory, sessionId, member)
+    const local = await target(directory, sessionId, member, method === "tools/list")
     const check = () => {
       if (!live() || !member() || (local && !local.current()) || binding !== key) throw new Refusal("signed_out")
       if (Date.now() >= deadline) throw new Refusal("offline")
@@ -196,7 +207,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
       check()
       return tools.filter(tool => chatTools.has(tool.name))
     }
-    const api: Contract = {
+    const checked: Contract = {
       async tools() { check(); const value = await client.tools(); check(); return value },
       async call<T>(tool: string, data: Input, stable?: string) {
         check()
@@ -205,6 +216,7 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
         return value
       },
     }
+    const api = local ? local.watch(checked) : checked
     const name = params?.name
     const args = params?.arguments ?? {}
     if (method !== "tools/call" || !text(name) || !record(args)) throw new Refusal("invalid_request")

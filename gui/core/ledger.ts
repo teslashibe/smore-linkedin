@@ -86,10 +86,10 @@ export function Folder<F extends object>(disk: Disk, plugin: string, session: st
     return { sessions, version: Object.hasOwn(sessions, session) ? JSON.stringify(sessions[session]) : "" }
   }
 
-  async function read<K extends keyof F>(kind: K, fallback: F[K]): Promise<F[K]> {
+  async function read<K extends keyof F>(kind: K, fallback: F[K], remember = true): Promise<F[K]> {
     await writes.get(disk)
     const { sessions, version } = await snapshot(kind)
-    versions.set(kind, version)
+    if (remember) versions.set(kind, version)
     if (!version) return fallback
     const value = sessions[session] as F[K]
     if (!validate(value, kind)) throw new Error("Invalid saved data")

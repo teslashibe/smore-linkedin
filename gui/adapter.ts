@@ -392,6 +392,7 @@ function refusal(error: unknown): Outcome | undefined {
     case "monthly_invitation_limit": return restage("This sender has reached the monthly invitation limit.")
     case "daily_invitation_number": return restage("This sender has used today’s invitation allowance.")
     case "daily_limit": return restage("This sender has used today’s request allowance.")
+    case "credits_exhausted": return restage("Check your workspace’s credit balance.")
     case "sender_paused": return restage("Sending is paused for this LinkedIn sender.")
     case "activity_disabled": return { detail: "Check LinkedIn monitoring for this sender in S’more." }
     case "outreach_disabled": return { detail: "LinkedIn outreach is disabled for this workspace." }
@@ -439,7 +440,7 @@ function enrollmentResult(review: EnrollmentReview, rows: EnrollmentRow[], revis
 }
 
 export async function submitEnrollment(api: Contract, review: EnrollmentReview, baseKey: string, persist: Persist,
-    settle: (key: string, results: RowResult[]) => Promise<void>): Promise<RowResult[]> {
+    settle: (key: string, results: RowResult[]) => Promise<void>, eligible = () => true): Promise<RowResult[]> {
   const approved = consume(api, review)
   checkKey(baseKey)
   const results: RowResult[] = []
@@ -447,7 +448,7 @@ export async function submitEnrollment(api: Contract, review: EnrollmentReview, 
   let learning = approved.learning
   for (const { key, revision, rows, exactRequest: request } of enrollmentChunks(approved, baseKey)) {
     const available = await recheckEnrollment(api, approved, revision, rows, !results.length)
-    learning = learning && available
+    learning = learning && available && eligible()
     const exactRequest = approved.learning && !learning ? freeze({ ...request, rows: records(request.rows).map(
       ({ voice_confirmation, signal_context, ...row }) => row) }) : request
     await persist(key, exactRequest)

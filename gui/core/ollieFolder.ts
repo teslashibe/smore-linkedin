@@ -166,6 +166,12 @@ finally:
 print(json.dumps(dict(versions=versions)))
 `
 
+const targeting = new Map<string, Promise<void>>()
+
+export function pendingTargeting(directory: string) {
+  return targeting.get(directory)
+}
+
 export function OllieFolder(process: ProcessService, directory: string, session: string, current: () => boolean,
     validate: (value: Files[keyof Files], kind: keyof Files) => boolean, legacy?: string) {
   const saved = new Map<keyof Files, { version: string; sessions: Record<string, unknown> }>()
@@ -184,8 +190,9 @@ export function OllieFolder(process: ProcessService, directory: string, session:
     if (!result.ok) throw new Error("Couldn’t verify Ollie’s folder. Reload before continuing.")
     return JSON.parse(result.stdout)
   }
-  async function read<K extends keyof Files>(name: K, fallback: Files[K]): Promise<Files[K]> {
-    await writing
+  async function read<K extends keyof Files>(name: K, fallback: Files[K], remember = true): Promise<Files[K]> {
+    if (remember) await writing
+    if (name !== "queue") await pendingTargeting(directory)
     let version: string | undefined
     let offset = 0
     const parts: string[] = []
@@ -216,7 +223,7 @@ export function OllieFolder(process: ProcessService, directory: string, session:
       value = { ...value, replies: [...value.replies, ...prior.replies] }
       if (!validate(value, name)) throw new Error("Invalid saved data")
     }
-    saved.set(name, { version, sessions: data.sessions })
+    if (remember) saved.set(name, { version, sessions: data.sessions })
     return value
   }
   function commit(entries: [keyof Files, Files[keyof Files]][], deadline?: number) {
@@ -240,10 +247,14 @@ export function OllieFolder(process: ProcessService, directory: string, session:
         return { name, version: before.version, write: JSON.stringify({ version: 1, sessions }) }
       })
       if (deadline !== undefined && Date.now() >= deadline) throw new Error("Targeting request expired")
-      const { versions } = await access({ updates, session, deadline }).catch(error => {
-        if (deadline === undefined || !current() || Date.now() >= deadline) throw error
-        return access({ verify: updates, deadline })
-      })
+      let result
+      try {
+        result = await access({ updates, session, deadline })
+      } catch (error) {
+        if (deadline === undefined || !current()) throw error
+      }
+      if (deadline !== undefined && (!result || Date.now() >= deadline)) result = await access({ verify: updates })
+      const versions = result?.versions
       for (const name of next.keys()) {
         if (typeof versions?.[name] !== "string" || !/^[0-9a-f]{64}$/.test(versions[name])) throw new Error("Invalid saved data")
       }
@@ -256,7 +267,13 @@ export function OllieFolder(process: ProcessService, directory: string, session:
     return commit([[name, value]])
   }
   function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>, deadline: number) {
-    return commit([["settings", settings], ["icp", icp]], deadline - 1000)
+    const previous = targeting.get(directory)
+    const result = commit([["settings", settings], ["icp", icp]], deadline - 1000)
+    const pending = Promise.all([previous, writing]).then(() => {
+      if (targeting.get(directory) === pending) targeting.delete(directory)
+    })
+    targeting.set(directory, pending)
+    return result
   }
   return { read, write, saveTargeting }
 }

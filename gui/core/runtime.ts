@@ -5,7 +5,7 @@ import { Grant, loopback, origin, type CampAccount } from "./grant"
 import { Transport } from "./transport"
 import { Contract, Refusal } from "./contract"
 import { Folder } from "./ledger"
-import { OllieFolder } from "./ollieFolder"
+import { OllieFolder, pendingTargeting } from "./ollieFolder"
 import { Tick } from "./tick"
 import { Voice } from "./voice"
 import { Settings, allowed } from "./settings"
@@ -15,7 +15,7 @@ import { blank, pendingReply, QueueStore, text, validFile, type Files, type ICP 
 import { Approvals } from "./review"
 import { LinkedInView } from "./linkedInView"
 import type { Action, Filter, Panel, SenderChoice, Tab } from "./panel"
-import { citedSignal, confirmedCount, rank, validateLead, type Policy } from "../adapter"
+import { citedSignal, rank, validateLead, type Policy } from "../adapter"
 import { classifyRefusal, conversationKey, inboxCounts, listConversations, markConversation, readThread, refreshInbox,
   replyMode, type Conversation, type InboxFilter } from "../inbox"
 
@@ -72,7 +72,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const validate = (value: Files[keyof Files], kind: keyof Files) => validFile(value, kind, citedSignal)
   const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate, legacy) : undefined
   const disk = member ?? (auth.camp ? undefined : Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate))
-  const api: API = Contract(blueprint, Transport(auth, current))
+  const api = watch(Contract(blueprint, Transport(auth, current)))
   const settings = Settings(blueprint)
   const state: Panel = {
     phase: auth.phase, authMessage: "", waiting: false, waitingForOllie: !disk, limited: false, removalFailed: false,
@@ -82,6 +82,12 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   }
   let connect = ""
   let version = 0
+  let inboxVersion = 0
+  let requested = 0
+  let observed = 0
+  let unavailable = 0
+  let belowThreshold = 0
+  const connections = new Map<string, SenderChoice | undefined>()
   let writing = false
   let disposed = false
   const queue = QueueStore(async q => {
@@ -132,21 +138,68 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       redraw()
     })
   }
-  const approvals = Approvals(api, state, queue, () => system.RandomId(), ready, review)
+  function countFor(sender: SenderChoice) {
+    const row = connections.get(sender.connection_id)
+    if (row?.member_urn !== sender.member_urn || row.status !== "connected") return
+    const count = row.confirmed_linkedin_sends_count
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) return count
+  }
+  function watch(client: API): API {
+    return {
+      tools: client.tools,
+      async call<T>(name: string, input: Record<string, unknown>, key?: string) {
+        if (name !== "smore_list_linkedin_connections") return client.call<T>(name, input, key)
+        const order = ++requested
+        const value = await client.call<T>(name, input, key)
+        if (!ready() || order < observed) return value
+        observed = order
+        connections.clear()
+        const rows = (value as Accounts)?.connections
+        if (Array.isArray(rows)) for (const row of rows) {
+          if (text(row?.connection_id)) connections.set(row.connection_id, connections.has(row.connection_id) ? undefined : row)
+        }
+        const sender = state.sender
+        if (sender) {
+          const count = countFor(sender)
+          if (count === undefined) unavailable++
+          if (count === undefined || count < settings.learningThreshold) {
+            belowThreshold++
+            for (const [id, draft] of target.drafts) if (draft.threshold !== undefined) target.drafts.delete(id)
+          }
+          sender.confirmed_linkedin_sends_count = count
+          redraw()
+        }
+        return value
+      },
+    }
+  }
+  async function verifyLearning() {
+    if (!disk || !ready() || !settings.learningEnabled) throw new Refusal("account_forbidden")
+    const saved = await disk.read("settings", Settings(blueprint), false)
+    if (!ready() || !settings.learningEnabled || !saved.learningEnabled || saved.learningThreshold !== settings.learningThreshold ||
+        (saved.channel.sender && saved.channel.sender !== state.sender?.connection_id)) {
+      if (!saved.learningEnabled) settings.learningEnabled = false
+      target.drafts = new Map()
+      redraw()
+      throw new Refusal("account_forbidden")
+    }
+  }
+  const approvals = Approvals(api, state, queue, () => system.RandomId(), ready, review, () => unavailable, verifyLearning)
   const base = origin(blueprint.developmentOrigin)
   async function readAccounts(preferred = settings.channel.sender, client = api) {
     const tools = new Set((await client.tools()).map(t => t.name))
     const result = await client.call<Accounts>("smore_list_linkedin_connections", {})
     if (!Array.isArray(result?.connections)) throw new Refusal("invalid_response")
     const senders: SenderChoice[] = []
+    const ids = new Set<string>()
     for (const row of result.connections) {
       if (row?.status !== "connected" || !text(row.connection_id) || !text(row.member_urn)) continue
-      if (senders.some(s => s.connection_id === row.connection_id)) throw new Refusal("invalid_response")
-      const count = confirmedCount(result, row.connection_id)
+      if (ids.has(row.connection_id)) throw new Refusal("invalid_response")
+      ids.add(row.connection_id)
       senders.push({ connection_id: row.connection_id, member_urn: row.member_urn,
         display_name: text(row.display_name) ? row.display_name : row.member_urn, status: row.status,
         can_send: row.can_send === true && auth.scopes.includes("linkedin:outreach:send"),
-        confirmed_linkedin_sends_count: row.confirmed_linkedin_sends_count === count ? count : undefined })
+        confirmed_linkedin_sends_count: countFor(row) })
     }
     const url = text(result.connect_url) && result.connect_url.startsWith(base + "/app/") ? result.connect_url : ""
     const chosen = senders.find(s => s.connection_id === preferred) ?? (!preferred && senders.length === 1 ? senders[0] : undefined)
@@ -164,16 +217,18 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       state.policy = undefined
     }
     state.sender = chosen
-    if (chosen) settings.channel.sender = chosen.connection_id
+    if (chosen) {
+      chosen.confirmed_linkedin_sends_count = countFor(chosen)
+      settings.channel.sender = chosen.connection_id
+    }
   }
   async function refreshCount() {
     const sender = state.sender
     if (!sender) throw new Refusal("connection_required")
+    const before = unavailable
     const { chosen } = await readAccounts(sender.connection_id)
     if (!ready() || sender !== state.sender || chosen?.member_urn !== sender.member_urn) throw new Refusal("connection_required")
-    sender.confirmed_linkedin_sends_count = chosen.confirmed_linkedin_sends_count
-    redraw()
-    return sender.confirmed_linkedin_sends_count
+    return before === unavailable ? sender.confirmed_linkedin_sends_count : undefined
   }
   async function readPolicy(sender: SenderChoice, client = api) {
     const p = await client.call<Policy>("smore_get_linkedin_activity_policy", { connection_id: sender.connection_id })
@@ -209,11 +264,11 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
           error.message : "Couldn’t verify this action. Check the latest status in S’more before continuing.")
     redraw()
   }
-  async function inbox() {
+  async function inbox(before = inboxVersion) {
     const sender = state.sender
     if (!sender) return
     const rows = await listConversations(api, sender.member_urn)
-    if (sender !== state.sender) return
+    if (sender !== state.sender || before !== inboxVersion) return
     displayInbox(rows)
   }
   function displayInbox(rows: Conversation[]) {
@@ -226,15 +281,23 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       state.thread = { ...state.thread, deliveryUncertain: true }
     }
   }
+  async function refreshSender(before = inboxVersion) {
+    const sender = state.sender
+    if (!sender) return
+    const results = await Promise.allSettled([policy(), inbox(before)])
+    for (const result of results) if (result.status === "rejected") problem(result.reason)
+    if (ready() && sender === state.sender && queue.available) {
+      void approvals.checkReplies(sender.connection_id).catch(problem)
+      void approvals.check(sender.connection_id).catch(problem)
+    }
+  }
   async function synchronize() {
     const previous = state.sender
+    const before = inboxVersion
     const accounts = await readAccounts()
     if (!ready() || writing || previous !== state.sender) return
     choose(accounts)
-    const sender = state.sender
-    if (!sender) return
-    const results = await Promise.allSettled([policy(), inbox(), approvals.check(sender.connection_id)])
-    for (const result of results) if (result.status === "rejected") problem(result.reason)
+    await refreshSender(before)
   }
   const tick = Tick(api, { async discover() {
     if (!state.review && !state.recording && !writing) await synchronize()
@@ -375,12 +438,15 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
     if (action === "mark" && state.selected && (id === "done" || id === "waiting_on_us")) {
       const row = await markConversation(api, state.selected, id)
+      inboxVersion++
       state.conversations = state.conversations.map(c => conversationKey(c) === conversationKey(row) ? row : c)
       state.selected = row
       return
     }
     if (action === "refresh" && state.sender) {
+      inboxVersion++
       const result = await refreshInbox(api, state.sender)
+      inboxVersion++
       state.conversations = result.conversations
       state.message = result.notice
       const selected = state.selected
@@ -392,10 +458,18 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       return
     }
     if (action === "sender" && id) {
-      if (!state.senders.some(row => row.connection_id === id)) throw new Refusal("connection_required")
-      choose(await readAccounts(id))
-      await persistSettings()
-      return tick.now()
+      const selected = state.senders.find(row => row.connection_id === id)
+      if (!selected) throw new Refusal("connection_required")
+      writing = true
+      try {
+        const accounts = await readAccounts(id)
+        if (accounts.chosen?.member_urn !== selected.member_urn) throw new Refusal("connection_required")
+        await persistSettings({ ...settings, channel: { ...settings.channel, sender: id } })
+        if (!ready()) return
+        choose(accounts)
+        await refreshSender()
+      } finally { writing = false }
+      return
     }
     const next = { ...settings }
     if (action === "cadence") next.tickCadence = settings.tickCadence ? 0 : 60
@@ -438,7 +512,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     else if (editable()) void act("dictate")
   })
   for (const editor of [state.note, state.after, state.reply]) editor.Changed.Connect(() => { if (!disposed && current()) refresh() })
-  const target: Target = { queue, saveICP, refreshCount, sender: () => state.sender, drafts: new Map(), settings, current: ready }
+  const target: Target = { queue, saveICP, watch, refreshCount, verifyLearning, eligibility: () => belowThreshold,
+    sender: () => state.sender, drafts: new Map(), settings, current: ready }
   return {
     load, state, current, editable, close, target, location,
     dictate: () => act("dictate"),
@@ -489,13 +564,14 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
     }
     const auth = Grant(blueprint, ctx.GetService("Secrets"), ctx.GetService("Http"), loopback(ctx.GetService("Process")),
       url => ctx.GetService("System").OpenExternal(url), () => route(false), account, () => camp.Get()?.openAccount())
-    async function bind(directory: string, id: string, member: () => boolean) {
+    async function bind(directory: string, id: string, member: () => boolean, discovery: boolean) {
       if (!member()) return
       if (!owner || owner.directory !== directory || owner.id !== id || !owner.member?.()) {
         owner = { directory, id, member }
         route(true)
       }
-      await loading
+      if (discovery) await pendingTargeting(directory)
+      else await loading
       if (member() && active?.location === owner && active?.current()) return active.target
     }
     function detach() {

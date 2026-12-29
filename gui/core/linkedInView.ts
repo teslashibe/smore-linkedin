@@ -257,8 +257,9 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
       note(pending.receipt.detail || "Waiting for delivery confirmation. Check the status before sending again."),
       button("check", "Check delivery", { icon: "refresh" }),
     ])
-    if (thread?.deliveryUncertain) return note("An earlier message has uncertain delivery. Refresh the thread before sending again.")
-    const mode = thread && replyMode(thread)
+    if (!thread) return note("Refresh to read the latest message before replying.")
+    if (thread.deliveryUncertain) return note("An earlier message has uncertain delivery. Refresh the thread before sending again.")
+    const mode = replyMode(thread)
     const frozen = !mode || !state.sender?.can_send || !state.tools.has("smore_submit_linkedin_message")
     const text = state.reply.Text()
     return card("compose", [

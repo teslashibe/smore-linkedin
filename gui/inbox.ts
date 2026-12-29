@@ -285,6 +285,7 @@ const refusals: Record<string, string> = {
   monthly_invitation_limit: "This sender has reached the monthly invitation limit. Wait until next month.",
   daily_invitation_number: "This sender has used today’s invitation allowance. Wait for the next sending day.",
   daily_limit: "This sender has used today’s request allowance. Wait for it to reset.",
+  credits_exhausted: "Check your workspace’s credit balance before reviewing this message again.",
   insufficient_scope: "Sign in again and approve LinkedIn access for this workspace.",
   missing_scope: "Check LinkedIn access in S’more and sign in again.",
   ended_approval: "The approval ended. Review the current campaign and renew approval in S’more.",
