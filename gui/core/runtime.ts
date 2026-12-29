@@ -142,10 +142,12 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       redraw()
     })
   }
-  function countFor(sender: SenderChoice) {
+  function connected(sender: SenderChoice) {
     const row = connections.get(sender.connection_id)
-    if (row?.member_urn !== sender.member_urn || row.status !== "connected") return
-    const count = row.confirmed_linkedin_sends_count
+    if (row?.member_urn === sender.member_urn && row.status === "connected") return row
+  }
+  function countFor(sender: SenderChoice) {
+    const count = connected(sender)?.confirmed_linkedin_sends_count
     if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) return count
   }
   function watch(client: API): API {
@@ -226,12 +228,18 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       settings.channel.sender = chosen.connection_id
     }
   }
-  async function refreshCount() {
+  async function verifySender() {
     const sender = state.sender
     if (!sender) throw new Refusal("connection_required")
-    const before = unavailable
     const { chosen } = await readAccounts(sender.connection_id)
-    if (!ready() || sender !== state.sender || chosen?.member_urn !== sender.member_urn) throw new Refusal("connection_required")
+    const active = state.sender
+    if (!ready() || active?.connection_id !== sender.connection_id || active.member_urn !== sender.member_urn ||
+        chosen?.member_urn !== sender.member_urn || !connected(sender)) throw new Refusal("connection_required")
+    return active
+  }
+  async function refreshCount() {
+    const before = unavailable
+    const sender = await verifySender()
     return before === unavailable ? sender.confirmed_linkedin_sends_count : undefined
   }
   async function readPolicy(sender: SenderChoice, client = api) {
@@ -395,8 +403,15 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       if (row) await openThread(row)
       return
     }
-    if (action === "tick" || action === "check") return disk ? tick.now() : synchronize()
+    if (action === "tick") return disk ? tick.now() : synchronize()
     if (!queue.available) throw new Refusal("invalid_response")
+    if (action === "check") {
+      const sender = await verifySender()
+      if (!ready() || !queue.available) return
+      const check = state.tab === "Inbox" ? approvals.checkReplies : approvals.check
+      void check(sender.connection_id).catch(problem)
+      return
+    }
     const card = state.cards.find(c => c.row_id === id)
     if (card && (action === "source" || action === "profile") && citedSignal(card)) {
       return system.OpenExternal(action === "source" ? card.source_url : card.profile_url)
@@ -604,7 +619,7 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
         if (revision !== -1) {
           const valid = () => !disposed && auth.phase === "ready" && auth.revision === revision && server.IsLocal() && auth.aligned()
           const client = Contract(blueprint, Transport(auth, valid))
-          relay = Relay(ctx, auth.workspace, client, valid, bind, detach, auth.camp?.profile)
+          relay = Relay(ctx, auth.workspace, client, valid, bind, detach, auth.scopes.includes("research:read"), auth.camp?.profile)
         }
       }
       if (owner && !owner.member?.()) owner = undefined

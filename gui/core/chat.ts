@@ -169,7 +169,7 @@ async function draft(api: Contract, args: Input, local: Target, resume: boolean)
 
 export function Relay(ctx: WindowContext, workspaceId: string, client: Contract, current: () => boolean,
     target: (directory: string, sessionId: string, valid: () => boolean, discovery: boolean) => Promise<Target | undefined>,
-    detached: () => void, campProfile?: string) {
+    detached: () => void, research: boolean, campProfile?: string) {
   const contracts = ctx.GetService("Contracts")
   const camp = contracts.Use<Channel>("camp.smore.mcp")
   const system = ctx.GetService("System")
@@ -211,8 +211,19 @@ export function Relay(ctx: WindowContext, workspaceId: string, client: Contract,
     check()
     if (fresh && local) local.drafts = new Map()
     if (method === "tools/list") {
-      const tools = await client.tools()
+      let tools = await client.tools(fresh)
       check()
+      if (fresh && research) {
+        const latestStart = deadline - 30000
+        for (const delay of [1, 2, 4, 8]) {
+          if (tools.some(tool => evidence.lookup(tool.name)) || Date.now() + delay * 1000 >= latestStart) break
+          await task.wait(delay)
+          check()
+          if (Date.now() >= latestStart) break
+          tools = await client.tools(true)
+          check()
+        }
+      }
       return tools.filter(tool => chatTools.has(tool.name))
     }
     const checked: Contract = {

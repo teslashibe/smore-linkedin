@@ -370,6 +370,18 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
 
 async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>, limited = false,
     queueSessions: (f: Desktop) => string[] = f => [f.session]) {
+  return mountedWindow(async f => {
+    const list = await f.turn()
+    assert.equal(list.ok, true)
+    const allowed = limited ? ["smore_list_linkedin_connections", "smore_get_linkedin_activity_policy", "smore_list_linkedin_people",
+      "smore_list_linkedin_conversations", "smore_get_linkedin_conversation", "smore_list_linkedin_templates",
+      "smore_preview_linkedin_template", "smore_get_linkedin_automation_defaults"] : [...chatTools]
+    assert.deepEqual(list.value.map((t: { name: string }) => t.name).sort(), allowed.sort())
+    await run(f)
+  }, limited, queueSessions)
+}
+
+async function mountedWindow(run: (f: Desktop) => Promise<void>, limited: boolean, queueSessions: (f: Desktop) => string[] = f => [f.session]) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "ollie-window-")))
   const previous = Object.getOwnPropertyDescriptor(globalThis, "task")
   Object.defineProperty(globalThis, "task", { configurable: true, value: {
@@ -383,12 +395,6 @@ async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>,
     await flush()
     assert.equal(f.peer().workspaceId, f.workspaceId)
     assert.equal(f.peer().profile, f.profile)
-    const list = await f.turn()
-    assert.equal(list.ok, true)
-    const allowed = limited ? ["smore_list_linkedin_connections", "smore_get_linkedin_activity_policy", "smore_list_linkedin_people",
-      "smore_list_linkedin_conversations", "smore_get_linkedin_conversation", "smore_list_linkedin_templates",
-      "smore_preview_linkedin_template", "smore_get_linkedin_automation_defaults"] : [...chatTools]
-    assert.deepEqual(list.value.map((t: { name: string }) => t.name).sort(), allowed.sort())
     await run(f)
     for (const call of f.calls) {
       assert.equal(call.url, f.resource)
@@ -407,6 +413,78 @@ async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>,
     else Reflect.deleteProperty(globalThis, "task")
     rmSync(directory, { recursive: true, force: true })
   }
+}
+
+for (const mode of ["warm", "delayed", "unavailable", "partial", "limited", "disconnect", "refused", "late refusal", "deadline", "suspended"]) {
+  test(`chat discovery during catalog refresh: ${mode}`, () => mountedWindow(async f => {
+    const http = f.ctx.GetService("Http")
+    const fetch = http.FetchAsync
+    const waits: number[] = []
+    let resume!: () => void
+    let cold = mode !== "warm" && mode !== "limited"
+    const lookup = "smore_lookup_linkedin_post_comments"
+    Object.assign(task, { async wait(seconds: number) {
+      waits.push(seconds)
+      if (mode === "disconnect") await new Promise<void>(resolve => { resume = resolve })
+      if (mode === "delayed" && waits.length === 2) cold = false
+      if (mode === "suspended") Date.now = () => now() + 91000
+    } })
+    Object.assign(http, { async FetchAsync(request: HttpRequest) {
+      if (request.json?.method !== "tools/list") return fetch(request)
+      f.calls.push(request)
+      if (mode === "refused" || (mode === "late refusal" && waits.length)) return { status: 403 }
+      const { id } = request.json
+      const names = [...chatTools, "smore_lookup_x_profile", "smore_get_draft", "smore_submit_linkedin_message"]
+      const tools = names.filter(name => !cold || !chatTools.has(name) || !name.startsWith("smore_lookup_") ||
+        (mode === "partial" && name === lookup)).map(name => ({ name, inputSchema: { type: "object" } }))
+      return { status: 200, ok: true, json: { id, jsonrpc: "2.0", result: { tools } } }
+    } })
+    const listings = () => f.calls.filter(r => r.json.method === "tools/list").length
+    const research = (list: { name: string }[]) => list.filter(t => t.name.startsWith("smore_lookup_"))
+    const now = Date.now
+    const id = f.start()
+    try {
+      if (mode === "deadline") Date.now = () => now() + 91000
+      await flush()
+    } finally { Date.now = now }
+    if (mode === "disconnect") {
+      assert.equal(listings(), 2)
+      assert.equal(typeof resume, "function")
+      f.peer().disconnect()
+      resume()
+      await flush()
+      assert.equal(f.peer().take(id), null)
+      assert.equal(listings(), 2)
+      return
+    }
+    const answer = JSON.parse(f.peer().take(id)!)
+    if (mode === "refused" || mode === "late refusal") {
+      assert.equal(answer.ok, false)
+      assert.deepEqual(waits, mode === "refused" ? [] : [1])
+      assert.equal(listings(), 2 + waits.length)
+      return
+    }
+    assert.ok(answer.ok)
+    assert.ok(answer.value.every((t: { name: string }) => chatTools.has(t.name)))
+    const count = mode === "partial" ? 1 : ["warm", "delayed"].includes(mode) ? 42 : 0
+    assert.equal(research(answer.value).length, count)
+    const delays: Record<string, number[]> = { delayed: [1, 2], unavailable: [1, 2, 4, 8], suspended: [1] }
+    assert.deepEqual(waits, delays[mode] ?? [])
+    assert.equal(listings(), mode === "suspended" ? 2 : 2 + waits.length)
+    if (!count && mode !== "limited") {
+      assert.equal((await f.turn(lookup)).error, "missing_scope")
+      cold = false
+      f.peer().disconnect()
+      const fresh = await f.turn()
+      assert.equal(research(fresh.value).length, 42)
+    }
+    assert.ok(f.calls.every(r => !r.json.params.name?.startsWith("smore_lookup_")))
+    if (mode !== "limited") {
+      assert.ok((await f.turn(lookup)).ok)
+      assert.equal(f.sent(lookup).length, 1)
+    }
+    assert.equal(f.dispatched.length, 0)
+  }, mode === "limited"))
 }
 
 test("the chat header toggles the local LinkedIn panel only for the current session, even when signed out", () => windowTest(async f => {
@@ -774,6 +852,44 @@ for (const count of [0, 99, 100]) {
     assert.deepEqual(f.sent(tool), [count < 100 ? args : { ...args, sender_urn: f.sender.member_urn, learning_threshold: 100 }])
     assert.equal(f.sent(list).length, reads + 1)
     assert.ok(f.words().includes(`${count} / 100 confirmed sends`))
+  }))
+}
+
+for (const source of ["hourly", "chat"]) for (const change of ["same", "other member", "other connection", "missing count", "below threshold"]) {
+  test(`draft count overlaps ${source} sender verification: ${change}`, () => windowTest(async f => {
+    const tool = "smore_draft_linkedin_message"
+    const list = "smore_list_linkedin_connections"
+    f.sender.confirmed_linkedin_sends_count = 99
+    await f.press("tab", "Settings")
+    await f.press("learning")
+    const hourly = await hourlyTick(f)
+    const reads = f.sent(list).length
+    const args = { type: "invite", source_text: "Hello Sam", idempotency_key: "draft-overlap" }
+    const sender = { ...f.sender, confirmed_linkedin_sends_count: 100 }
+    f.responses[tool] = () => ({ type: "invite", draft_id: "overlap", platform: "linkedin", state: "ready", options: [] })
+    let release!: () => void
+    f.responses[list] = () => new Promise(resolve => { release = () => resolve({ connections: [sender] }) })
+    const id = f.start(tool, args)
+    await flush()
+    assert.equal(typeof release, "function")
+    const latest = { ...sender, confirmed_linkedin_sends_count: change === "missing count" ? undefined : change === "below threshold" ? 99 : 100 }
+    if (change === "other member") latest.member_urn = "urn:li:fsd_profile:replacement"
+    if (change === "other connection") latest.connection_id = "replacement"
+    f.responses[list] = () => ({ connections: [latest] })
+    try {
+      if (source === "hourly") await hourly()
+      else assert.ok((await f.turn(list)).ok)
+    } finally { release(); await flush() }
+    assert.equal(f.sent(list).length, reads + 2)
+    const answer = JSON.parse(f.peer().take(id)!)
+    if (change.startsWith("other")) {
+      assert.equal(answer.error, "connection_required")
+      assert.deepEqual(f.sent(tool), [])
+    } else {
+      assert.equal(answer.ok, true, answer.error)
+      assert.deepEqual(f.sent(tool), [change === "same" ? { ...args, sender_urn: sender.member_urn, learning_threshold: 100 } : args])
+      assert.ok(f.words().includes(change === "missing count" ? "Learning is unavailable" : `${latest.confirmed_linkedin_sends_count} / 100 confirmed sends`))
+    }
   }))
 }
 
@@ -1608,6 +1724,57 @@ for (const code of ["credits_required", "insufficient_credits", "daily_limit", "
   }))
 }
 
+for (const outcome of ["credits_required", "insufficient_credits", "queued", "write failure"]) {
+  test(`reconnect overlaps the final reply save: ${outcome}`, () => windowTest(async f => {
+    const tool = "smore_submit_linkedin_message"
+    const lookup = "smore_get_linkedin_reply"
+    const ack = { reply_id: "one", run_id: "approved" }
+    if (outcome === "queued") {
+      f.responses[tool] = () => ack
+      f.responses[lookup] = () => ({ ...ack, conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming", delivery: "sent" })
+    } else f.refusals.set(tool, outcome === "write failure" ? "credits_required" : outcome)
+    await reviewSam(f)
+    const service = f.ctx.GetService("Process")
+    const run = service.RunAsync
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let writes = 0
+    Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+      if (JSON.parse(spec.stdin!).updates?.[0]?.name === "queue" && ++writes === 2) {
+        await held
+        if (outcome === "write failure") throw new Error("Write failed")
+      }
+      return run(spec)
+    } })
+    try {
+      await f.press("confirm")
+      assert.equal(writes, 2)
+      assert.deepEqual(f.queue().replies[0].receipt, { state: "checking" })
+      f.peer().disconnect()
+      assert.ok((await f.turn()).ok)
+    } finally { release(); await flush() }
+    const reply = f.queue().replies[0]
+    assert.equal(reply.key, f.sent(tool)[0].idempotency_key)
+    await f.press("tab", "Inbox")
+    await f.press(JSON.stringify([f.sender.member_urn, reply.args.conversation_urn, ""]))
+    if (outcome === "write failure") {
+      assert.equal(reply.receipt.state, "checking")
+      assert.equal(f.tree().some(w => w.key === "reply:input"), false)
+      await f.press("check")
+      assert.match(f.words(), /Checking delivery/)
+    } else {
+      assert.equal(reply.receipt.state, outcome === "queued" ? "sent" : "blocked")
+      if (outcome !== "queued") {
+        assert.match(reply.receipt.detail!, /credit/)
+        assert.ok(f.words().includes(reply.receipt.detail!))
+      }
+      assert.equal(f.control("reply:input").editor!.Text(), "")
+    }
+    assert.deepEqual(f.sent(lookup), outcome === "queued" ? [{ reply_id: ack.reply_id }] : [])
+    assert.equal(f.sent(tool).length, 1)
+  }))
+}
+
 test("a refused reply explanation belongs only to its original message", () => windowTest(async f => {
   f.refusals.set("smore_submit_linkedin_message", "credits_required")
   await reviewSam(f)
@@ -1623,6 +1790,36 @@ test("a refused reply explanation belongs only to its original message", () => w
 }))
 
 for (const held of ["smore_get_linkedin_activity_policy", "smore_list_linkedin_conversations"]) {
+  test(`Check delivery during an hourly wait for ${held} reads the receipt immediately`, () => windowTest(async f => {
+    const hourly = await hourlyTick(f)
+    const submit = "smore_submit_linkedin_message"
+    const read = "smore_get_linkedin_reply"
+    const ack = { reply_id: "one", run_id: "approved" }
+    let delivery = "queued"
+    f.responses[submit] = () => ack
+    f.responses[read] = () => ({ ...ack, conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming", delivery })
+    await reviewSam(f)
+    await f.press("confirm")
+    const previous = f.responses[held]
+    let release!: () => void
+    f.responses[held] = () => new Promise(resolve => { release = () => resolve(previous({})) })
+    const check = hourly()
+    await flush()
+    try {
+      assert.equal(typeof release, "function")
+      assert.equal(f.sent(read).length, 2)
+      assert.equal(f.queue().replies[0].receipt.state, "queued")
+      delivery = "sent"
+      await f.press("check")
+      assert.equal(f.sent(read).length, 3)
+      assert.equal(f.queue().replies[0].receipt.state, "sent")
+      assert.ok(!f.words().includes("Check delivery"))
+      assert.equal(f.control("reply:input").editor!.Text(), "")
+    } finally { release(); await check }
+    assert.equal(f.sent(submit).length, 1)
+    assert.deepEqual(f.sent(read), Array(3).fill({ reply_id: ack.reply_id }))
+  }))
+
   test(`reconnect settles a healthy receipt while ${held} is pending`, () => windowTest(async f => {
     const read = "smore_get_linkedin_reply"
     const args = { connection_id: f.sender.connection_id, conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming", body: "Hi" }
@@ -1642,6 +1839,71 @@ for (const held of ["smore_get_linkedin_activity_policy", "smore_list_linkedin_c
     } finally { release(); await flush() }
     assert.equal(f.sent(read).length, 1)
     assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
+  }))
+}
+
+test("Check status can reconcile enrollment while the hourly inbox is loading", () => windowTest(async f => {
+  const hourly = await hourlyTick(f)
+  await f.press("tab", "Outreach")
+  assert.equal((await stageSam(f)).value.staged, 1)
+  await f.press("batch")
+  await f.press("confirm")
+  const { row_id, invitation_note, first_message, profile_url } = f.queue().cards[0]
+  const read = "smore_list_linkedin_campaign_recipients"
+  const list = "smore_list_linkedin_conversations"
+  const previous = f.responses[list]
+  let release!: () => void
+  f.responses[list] = () => new Promise(resolve => { release = () => resolve(previous({})) })
+  const check = hourly()
+  await flush()
+  try {
+    assert.equal(f.sent(read).length, 1)
+    assert.equal(f.queue().cards[0].state, "checking")
+    f.responses[read] = () => ({ items: [{ row_id, invitation_note, first_message, person: { linkedin_url: profile_url },
+      batch_enrollment_id: "enrollment", batch_id: "batch", state: "invite_sent" }] })
+    await f.press("check")
+    assert.equal(f.sent(read).length, 2)
+    assert.equal(f.queue().cards[0].state, "enrolled")
+  } finally { release(); await check }
+  assert.equal(f.sent("smore_append_linkedin_campaign").length, 1)
+}))
+
+for (const change of ["an active poll", "a different member", "a different connection", "a newer member change"]) {
+  test(`Check delivery with ${change} skips another receipt request`, () => windowTest(async f => {
+    const hourly = await hourlyTick(f)
+    const submit = "smore_submit_linkedin_message"
+    const read = "smore_get_linkedin_reply"
+    const ack = { reply_id: "one", run_id: "approved" }
+    const status = { ...ack, conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming" }
+    f.responses[submit] = () => ack
+    f.responses[read] = () => ({ ...status, delivery: "queued" })
+    await reviewSam(f)
+    await f.press("confirm")
+    let release!: () => void
+    f.responses[read] = () => new Promise(resolve => { release = () => resolve({ ...status, delivery: "sent" }) })
+    const list = "smore_list_linkedin_connections"
+    const sender = { ...f.sender }
+    if (change === "a different connection") sender.connection_id = "replacement"
+    else sender.member_urn = "urn:li:fsd_profile:replacement"
+    let resume!: () => void
+    if (change === "an active poll") await hourly()
+    else if (change === "a newer member change") {
+      f.responses[list] = () => new Promise(resolve => { resume = () => resolve({ connections: [f.sender] }) })
+    } else f.responses[list] = () => ({ connections: [sender] })
+    const calls = f.sent(read).length
+    try {
+      await f.press("check")
+      if (change === "a newer member change") {
+        f.responses[list] = () => ({ connections: [sender] })
+        assert.ok((await f.turn(list)).ok)
+        resume()
+        await flush()
+      }
+      assert.equal(f.sent(read).length, calls)
+      assert.equal(f.queue().replies[0].receipt.state, "queued")
+    } finally { release?.(); await flush() }
+    assert.equal(f.queue().replies[0].receipt.state, change === "an active poll" ? "sent" : "queued")
+    assert.equal(f.sent(submit).length, 1)
   }))
 }
 
@@ -1971,6 +2233,33 @@ test("an older hourly inbox page cannot undo a manual mark or restore the badge"
   assert.match(f.words(), /No one is waiting/)
   await f.press("inboxFilter", "Done")
   assert.match(f.words(), /Sam Lee/)
+}))
+
+test("reconnect during a learning opt-out reloads the committed setting", () => windowTest(async f => {
+  f.sender.confirmed_linkedin_sends_count = 100
+  await f.press("tab", "Settings")
+  await f.press("learning")
+  assert.equal(f.control("learning").checked, true)
+  const service = f.ctx.GetService("Process")
+  const run = service.RunAsync
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  Object.assign(service, { async RunAsync(spec: ProcessSpec) {
+    if (JSON.parse(spec.stdin!).updates?.[0]?.name === "settings") await held
+    return run(spec)
+  } })
+  try {
+    await f.press("learning")
+    assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].learningEnabled, true)
+    f.peer().disconnect()
+    assert.ok((await f.turn()).ok)
+  } finally { release(); await flush() }
+  assert.equal(JSON.parse(read(f.path("settings"))).sessions[f.session].learningEnabled, false)
+  await f.press("tab", "Settings")
+  assert.equal(f.control("learning").checked, false)
+  const args = { type: "invite", source_text: "Hello Sam", idempotency_key: "draft-after-disconnect" }
+  assert.equal((await f.turn("smore_draft_linkedin_message", args)).value.state, "ready")
+  assert.deepEqual(f.sent("smore_draft_linkedin_message"), [args])
 }))
 
 test("disconnect during targeting waits for the original writer before reloading the committed sender", () => windowTest(async f => {

@@ -82,7 +82,7 @@ export interface Tool {
 export type BeforeSend = (retry: boolean) => Promise<void>
 
 export interface Contract {
-  tools(): Promise<readonly Tool[]>
+  tools(refresh?: boolean): Promise<readonly Tool[]>
   call<T>(name: string, args: Record<string, unknown>, key?: string, beforeSend?: BeforeSend): Promise<T>
 }
 

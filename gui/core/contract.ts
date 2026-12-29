@@ -187,9 +187,9 @@ export function Contract(blueprint: Blueprint, transport: ReturnType<typeof Tran
     return Object.freeze([...names.values()])
   }
 
-  async function tools() {
+  async function tools(refresh = false) {
     const start = session()
-    if (cache?.session === start) return cache.tools
+    if (!refresh && cache?.session === start) return cache.tools
     const list = discover(start).catch(error => {
       if (cache?.tools === list) cache = undefined
       throw refusal(error)

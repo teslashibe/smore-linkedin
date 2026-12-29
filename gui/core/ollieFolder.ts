@@ -166,10 +166,14 @@ finally:
 print(json.dumps(dict(versions=versions)))
 `
 
-const targeting = new Map<string, Promise<void>>()
+const writes = {
+  settings: new Map<string, Promise<void>>(),
+  icp: new Map<string, Promise<void>>(),
+  queue: new Map<string, Promise<void>>(),
+}
 
 export function pendingTargeting(directory: string) {
-  return targeting.get(directory)
+  return writes.icp.get(directory)
 }
 
 export function OllieFolder(process: ProcessService, directory: string, session: string, current: () => boolean,
@@ -192,7 +196,7 @@ export function OllieFolder(process: ProcessService, directory: string, session:
   }
   async function read<K extends keyof Files>(name: K, fallback: Files[K], remember = true): Promise<Files[K]> {
     if (remember) await writing
-    if (name !== "queue") await pendingTargeting(directory)
+    await writes[name].get(directory)
     let version: string | undefined
     let offset = 0
     const parts: string[] = []
@@ -261,19 +265,20 @@ export function OllieFolder(process: ProcessService, directory: string, session:
       for (const [name, sessions] of next) saved.set(name, { version: versions[name], sessions })
     })
     writing = result.catch(() => {})
+    for (const [name] of copies) {
+      const active = writes[name]
+      const pending = Promise.all([active.get(directory), writing]).then(() => {
+        if (active.get(directory) === pending) active.delete(directory)
+      })
+      active.set(directory, pending)
+    }
     return result
   }
   function write<K extends keyof Files>(name: K, value: Files[K]) {
     return commit([[name, value]])
   }
   function saveTargeting(settings: Files["settings"], icp: NonNullable<Files["icp"]>, deadline: number) {
-    const previous = targeting.get(directory)
-    const result = commit([["settings", settings], ["icp", icp]], deadline - 1000)
-    const pending = Promise.all([previous, writing]).then(() => {
-      if (targeting.get(directory) === pending) targeting.delete(directory)
-    })
-    targeting.set(directory, pending)
-    return result
+    return commit([["settings", settings], ["icp", icp]], deadline - 1000)
   }
   return { read, write, saveTargeting }
 }
