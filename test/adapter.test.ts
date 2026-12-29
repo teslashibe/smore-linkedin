@@ -400,6 +400,34 @@ test("each additional chunk checks for intervening workspace outreach before sav
   assert.equal(f.settled.get("changed:1")?.length, 100)
 })
 
+test("learning follows the verified sender before every chunk and cannot turn on mid-approval", async () => {
+  for (const count of [undefined, -1, "7", 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const f = fixture()
+    f.sender.confirmed_linkedin_sends_count = 0
+    const review = await reviewEnrollment(f.api, connection_id, leads(201), { learning: true })
+    assert.equal(review.learning, true)
+    await submitEnrollment(f.api, review, "change", f.persist, async (key, rows) => {
+      await f.settle(key, rows)
+      const current = key === "change:1" ? count : 1
+      f.tools.smore_list_linkedin_connections = () => ({ connections: [{ ...f.sender, confirmed_linkedin_sends_count: current }] })
+    })
+    assert.equal(f.writes.length, 3)
+    for (const [i, write] of f.writes.entries()) {
+      assert.deepEqual(write.args, f.saved.get(`change:${i + 1}`))
+      for (const row of write.args.rows as Data[]) {
+        assert.equal(Object.hasOwn(row, "voice_confirmation"), i === 0)
+        assert.equal(Object.hasOwn(row, "signal_context"), i === 0)
+      }
+    }
+    f.tools.smore_list_linkedin_connections = () => ({ connections: [{ ...f.sender, confirmed_linkedin_sends_count: count }] })
+    const inactive = await reviewEnrollment(f.api, connection_id, [lead("different")], { learning: true })
+    assert.equal(inactive.learning, false)
+    f.tools.smore_list_linkedin_connections = () => ({ connections: [f.sender] })
+    await submitEnrollment(f.api, inactive, "returned", f.persist, f.settle)
+    assert.doesNotMatch(JSON.stringify(f.writes.at(-1)), /voice_confirmation|signal_context/)
+  }
+})
+
 test("an existing approved batch verifies the original people and uses only create’s supported fields", async () => {
   const f = fixture(), input = leads(2)
   input[0].first_message = "Welcome."
@@ -553,7 +581,7 @@ test("sequence uncertainty reconciles only the selected account’s active inher
 })
 
 test("per-account refusals, pauses and foreign apply responses never appear as an activation", async () => {
-  for (const result of ["kept_exceptions", "needs_monitoring_policy", "paused", "unchanged", "activated"]) {
+  for (const result of ["kept_exceptions", "needs_monitoring_policy", "needs_authority", "paused", "unchanged", "activated"]) {
     const f = fixture()
     f.account.status = "paused"
     const account_id = result === "activated" ? "another" : connection_id
@@ -561,6 +589,21 @@ test("per-account refusals, pauses and foreign apply responses never appear as a
     const review = await reviewSequence(f.api, connection_id, sequence())
     const answer = await applySequence(f.api, review, "apply", f.persist)
     assert.equal(answer.state, result === "activated" ? "checking" : "blocked")
+    assert.equal(answer.restage, undefined)
+  }
+})
+
+test("a conflict with a mismatched account, sender, revision or result count stays uncertain", async () => {
+  const conflict = { account_id: connection_id, sender_urn, result: "conflict" }
+  for (const change of [{ defaults_revision: 5 }, { results: [conflict, conflict] },
+    { results: [{ ...conflict, account_id: "another" }] }, { results: [{ ...conflict, sender_urn: "another" }] }]) {
+    const f = fixture()
+    f.tools.smore_apply_linkedin_automation = () => ({ defaults_revision: 6, results: [conflict], ...change })
+    const review = await reviewSequence(f.api, connection_id, sequence())
+    const answer = await applySequence(f.api, review, "apply", f.persist)
+    assert.equal(answer.state, "checking")
+    assert.equal(answer.restage, undefined)
+    assert.equal(f.writes.length, 1)
   }
 })
 
