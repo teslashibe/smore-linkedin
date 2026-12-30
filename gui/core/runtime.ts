@@ -16,8 +16,8 @@ import { Approvals } from "./review"
 import { LinkedInView } from "./linkedInView"
 import type { Action, Filter, Panel, SenderChoice, Tab } from "./panel"
 import { citedSignal, rank, temporaryRefusal, validateLead, type Policy } from "../adapter"
-import { classifyRefusal, conversationKey, conversationName, inboxCounts, listConversations, markConversation, readThread,
-  refreshInbox, replyMode, sameAnchor, sameMessage, type Conversation, type InboxFilter, type Message } from "../inbox"
+import { classifyRefusal, conversationKey, conversationName, filterConversations, inboxCounts, listConversations, markConversation, readThread,
+  refreshInbox, replyMode, sameAnchor, sameMessage, searchConversations, type Conversation, type InboxFilter, type Message } from "../inbox"
 
 interface Team {
   register(teammate: Teammate): string
@@ -82,7 +82,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const state: Panel = {
     phase: auth.phase, authMessage: "", waiting: false, waitingForOllie: !disk, limited: false, removalFailed: false,
     workspace, settings, senders: [], canConnect: false, tools: new Set<string>(), message: "", busy: true, recording: false,
-    tab: "Outreach", filter: "New", inboxFilter: "Waiting on you", cards: [], activations: [], conversations: [],
+    tab: "Inbox", filter: "New", inboxFilter: "Needs reply", search: ctx.CreateEditor(), cards: [], activations: [], conversations: [],
     note: ctx.CreateEditor(), after: ctx.CreateEditor(), reply: ctx.CreateEditor(), badge: 0,
   }
   let connect = ""
@@ -116,7 +116,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     state.earlierReply = !!(sender && state.thread && queue.locks?.reply(sender.member_urn, state.thread.conversation_urn, state.thread.newest_urn))
     state.blocked = id && state.thread && !state.pending ?
       blockedReply(queue.value, id, state.thread.conversation_urn, state.thread.newest_urn, sender.member_urn) : undefined
-    state.badge = ready() ? state.cards.filter(c => c.state === "new").length + inboxCounts(state.conversations)["Waiting on you"] : 0
+    state.badge = ready() ? state.cards.filter(c => c.state === "new").length + inboxCounts(state.conversations)["Needs reply"] : 0
     refresh()
   }
   const visible = () => ready() && !disposed && layout.PanelState("main") === "visible"
@@ -261,6 +261,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       senderRevision++
       target.drafts = new Map()
       clearSelection()
+      state.search.SetText("")
+      state.inboxFilter = "Needs reply"
       state.conversations = []
       state.policy = undefined
     }
@@ -483,9 +485,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       if (auth.phase === "signed_out") await auth.start()
       return
     }
-    if (action === "tab" && id) { clearSelection(); state.tab = id as Tab; return }
+    if (action === "tab" && id && state.tab !== id) { clearSelection(); state.tab = id as Tab; return }
     if (action === "filter" && id) { state.filter = id as Filter; return }
-    if (action === "inboxFilter" && id) { clearSelection(); state.inboxFilter = id as InboxFilter; return }
+    if (action === "inboxFilter" && id && state.inboxFilter !== id) { clearSelection(); state.inboxFilter = id as InboxFilter; return }
     if (action === "back") return clearSelection()
     if (action === "settings") return system.OpenExternal(`${base}/app/settings?platform=linkedin&workspace_id=${encodeURIComponent(workspace)}`)
     if (action === "connect" && connect) return system.OpenExternal(connect)
@@ -498,7 +500,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
     if (action === "thread" && (queue.available || !disk)) {
       const row = state.conversations.find(row => conversationKey(row) === id)
-      if (row) await openThread(row)
+      if (row && (!state.selected || !state.thread || !sameAnchor(row, state.selected))) await openThread(row)
       return
     }
     if (action === "tick") return disk ? tick.now() : synchronize()
@@ -655,16 +657,30 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     if (key === "Escape") voice.cancel()
     else if (editable()) void act("dictate")
   })
-  for (const editor of [state.note, state.after, state.reply]) editor.Changed.Connect(() => { if (!disposed && current()) refresh() })
+  for (const editor of [state.note, state.after, state.reply, state.search]) editor.Changed.Connect(() => { if (!disposed && current()) refresh() })
+  let wide = false
+  function firstConversation() {
+    if (!wide || state.tab !== "Inbox" || state.selected || state.busy || state.review || state.message || !state.sender ||
+        (disk && !queue.available) || !state.tools.has("smore_get_linkedin_conversation")) return
+    const matches = searchConversations(state.conversations, state.search.Text())
+    return filterConversations(matches, state.inboxFilter)[0]
+  }
   const target: Target = { queue, saveICP, watch, refreshCount, verifyLearning, eligibility: () => belowThreshold,
     sender: selectedSender, drafts: new Map(), settings, current: ready }
   return {
     load, state, current, editable, close, target, location,
     dictate: () => act("dictate"),
-    view(view: View) {
+    view(view: View, props?: PanelProps) {
+      if (props) {
+        wide = props.active && props.width >= tokens.panel.splitAt
+        const first = firstConversation()
+        if (first) task.defer(() => {
+          if (current() && !disposed && visible() && first === firstConversation()) void act("thread", conversationKey(first))
+        })
+      }
       Object.assign(state, { phase: auth.phase, authMessage: auth.message, limited: auth.limited, readOnly: auth.readOnly, waiting: auth.waiting,
         removalFailed: auth.removalFailed, campWorkspace: auth.camp === null ? null : auth.camp?.workspaceId })
-      return LinkedInView(ui, Tokens(view.dark), state, act)
+      return LinkedInView(ui, Tokens(view.dark), state, act, props)
     },
     dispose() { disposed = true; tick.dispose(); close() },
   }
@@ -767,13 +783,13 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
       }
       redraw()
     }
-    function render(view: View, part: "panel" | "sidebar") {
+    function render(view: View, part: "panel" | "sidebar", props?: PanelProps) {
       signal.Version()
-      if (active?.current()) return active.view(view)[part]()
+      if (active?.current()) return active.view(view, props)[part]()
       return ui.text("Open a local session to review LinkedIn outreach.", { color: Tokens(view.dark).secondary })
     }
     ctx.AddPanel({ id: "main", title: blueprint.name, description: blueprint.role, icon: "speech-bubble",
-      width: tokens.panel.width, render: view => render(view, "panel"), onClose: () => active?.close() })
+      width: tokens.panel.splitWidth, render: (view, props) => render(view, "panel", props), onClose: () => active?.close() })
     ctx.AddSlot({ id: "sidebar", at: "sidebar.section", render: view => render(view, "sidebar") })
     ctx.AddSlot({ id: "header", at: "session.header", render(view, props) {
       signal.Version()

@@ -222,8 +222,10 @@ test("the approved workspace must pass the normal verification before it is save
   await f.grant.accept(callback)
   const fetch = f.http.FetchAsync
   const listing = { connections: [], connect_url: `${origin()}/app/settings?workspace_id=${space}&platform=linkedin` }
+  const lookups: HttpRequest[] = []
   Object.assign(f.http, { async FetchAsync(req: HttpRequest) {
     if (req.json?.method !== "tools/call") return fetch(req)
+    lookups.push(req)
     return { ok: true, ...success(req.json, { content: [{ type: "text", text: JSON.stringify(listing) }] }) }
   } })
   f.options.forbidden = true
@@ -235,8 +237,28 @@ test("the approved workspace must pass the normal verification before it is save
   f.options.forbidden = false
   await f.grant.discover(linkedInWorkspace, f.api.tools)
   assert.equal(f.grant.phase, "ready")
+  assert.equal(lookups.length, 2)
+  for (const req of lookups) {
+    assert.deepEqual(req.json.params, { name: "smore_list_linkedin_connections", arguments: {} })
+    assert.equal(req.headers?.["X-Workspace-ID"], undefined)
+  }
   assert.equal(f.grant.readOnly, true)
   assert.equal(JSON.parse([...f.vault.values()][0]).workspace, space)
+})
+
+test("a channel without an authorized discovery tool cannot start a workspace lookup", async () => {
+  for (const workspaceDiscovery of [undefined, { ...linkedin.workspaceDiscovery, scope: "research:read" },
+    { ...linkedin.workspaceDiscovery, tool: "smore_submit_linkedin_message" }]) {
+    const f = fixture({ ...linkedin, workspaceDiscovery })
+    f.options.scope = readScopes.join(" ")
+    await f.grant.start("limited")
+    await f.grant.accept(callback)
+    assert.equal(f.grant.canDiscover, false)
+    await f.grant.discover(linkedInWorkspace, f.api.tools)
+    assert.equal(f.grant.phase, "workspace")
+    assert.equal(f.grant.workspace, "")
+    assert.ok(f.requests.every(r => r.url !== resource))
+  }
 })
 
 test("a workspace lookup cannot complete after sign-out or run for a Camp account", async () => {

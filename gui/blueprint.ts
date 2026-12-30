@@ -82,6 +82,7 @@ export const blueprint = {
   scopes: ["linkedin:outreach:read", "linkedin:activity:read", "linkedin:inbox:read", ...optionalScopes],
   optionalScopes,
   requiredTools: ["smore_list_linkedin_connections"],
+  workspaceDiscovery: { tool: "smore_list_linkedin_connections", scope: "linkedin:outreach:read" },
   permits(name: string, scopes: readonly string[]) {
     if (name.startsWith("smore_lookup_")) return scopes.includes("research:read")
     if (["smore_draft_linkedin_message", "smore_get_draft", "smore_choose_draft"].includes(name)) {

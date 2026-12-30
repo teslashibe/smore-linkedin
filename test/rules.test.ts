@@ -63,7 +63,7 @@ test("the member folder preserves other workspaces across multi-part reads and r
   } finally { rmSync(root, { force: true, recursive: true }) }
 })
 
-type Widget = { kind: string; key?: string; text?: string; label?: string; items?: { id: string }[]; disabled?: boolean;
+type Widget = { kind: string; key?: string; text?: string; label?: string; value?: string; selected?: boolean; items?: { id: string }[]; disabled?: boolean;
   checked?: boolean; editor?: Editor; children?: Widget[]; onPress?: () => void; onChange?: (event: { value: string }) => void }
 export const widgets = new Proxy({}, { get: (_, kind) => (a: string | object, b?: Widget[]) =>
   ({ kind, ...(typeof a === "string" ? { text: a } : a), children: Array.isArray(b) ? b.filter(Boolean) : [] }) })
@@ -265,7 +265,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
   type Peer = { workspaceId: string; profile: string; request(id: string): boolean; take(id: string): string | null; disconnect(): void }
   let peer!: Peer
   let routed: typeof member | null = null
-  let changed!: () => void, dispose!: () => void, render!: (view: { dark: boolean }) => Widget
+  let changed!: () => void, dispose!: () => void, render!: (view: { dark: boolean }, props: Partial<PanelProps>) => Widget
   let header!: (view: { Handler(fn: () => void): () => void }, props: SessionHeaderSlotProps) => Widget | null
   const toggles: string[] = []
   let withdrawn = false, removed = false, serial = 0, generation = 1, opened = 0
@@ -345,10 +345,10 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     if (!answer) throw new Error("Missing answer")
     return JSON.parse(answer)
   }
-  const tree = () => {
+  const tree = (width = 470, height = 714, dark = false) => {
     const all: Widget[] = []
     function walk(node: Widget) { all.push(node); node.children?.forEach(walk) }
-    walk(render({ dark: false }))
+    walk(render({ dark }, { width, height, active: true }))
     return all
   }
   const words = () => tree().map(w => w.text).filter(Boolean).join("\n")
@@ -598,6 +598,7 @@ test("the chat header toggles the local LinkedIn panel only for the current sess
 }))
 
 test("a sender requiring verification cannot stage outreach and the workspace connection link is available", () => windowTest(async f => {
+  await f.press("tab", "Outreach")
   const connect_url = `https://app.makesmores.com/app/settings?platform=linkedin&workspace_id=${f.workspaceId}`
   f.responses.smore_list_linkedin_connections = () => ({ connect_url, connections: [
     { ...f.sender, status: "human_required", state: "connected", can_send: false },
@@ -654,6 +655,7 @@ test("signed-in background staging binds evidence and saves approvals in the mem
   assert.deepEqual((await stage(card)).value, { staged: 0, skipped: 1 })
   assert.deepEqual(f.sent("smore_list_linkedin_people").map(a => a.cursor), [undefined, "another-page", undefined, "another-page"])
   assert.equal(f.badges.at(-1), 2)
+  await f.press("tab", "Outreach")
   assert.ok(f.words().includes(card.signal_summary))
   const id = f.queue().cards[0].row_id
   await f.press("source")
@@ -675,6 +677,7 @@ test("signed-in background staging binds evidence and saves approvals in the mem
   assert.equal(f.dispatched[0].enrollments[0].sender_urn, f.sender.member_urn)
   assert.deepEqual(f.dispatched[0].enrollments[0].request, f.sent("smore_append_linkedin_campaign")[0])
   await f.press("reload")
+  await f.press("tab", "Outreach")
   await f.press("check")
   assert.equal(f.queue().cards[0].state, "checking")
   assert.equal(f.sent("smore_append_linkedin_campaign").length, 1)
@@ -693,6 +696,7 @@ test("a sourced first name and employer are visible before enrollment, and an em
   const card = { ...f.lead, signal_type, observed_at, first_name: "Invented", first_message: "" }
   assert.deepEqual((await f.turn("ollie_stage_leads", { connection_id, leads: [card] })).value, { staged: 1, skipped: 0 })
   assert.equal(f.queue().cards[0].first_name, "Sam")
+  await f.press("tab", "Outreach")
   await f.press("batch")
   assert.ok(f.words().includes("Add to workspace contacts if new: Sam · Oak"))
   assert.ok(f.words().includes("Previously approved account messages or sequences may still run."))
@@ -864,6 +868,7 @@ test("checking a personal suggestion stops when learning is disabled or the brid
   const receipt = { draft_id: "waiting" }
   f.responses.smore_draft_linkedin_message = () => ({ ...receipt, platform: "linkedin", type: "invite", state: "writing", poll_after_s: 125 })
   f.sender.confirmed_linkedin_sends_count = 100
+  await f.press("tab", "Outreach")
   await f.press("tick")
   await f.press("tab", "Settings")
   await f.press("learning")
@@ -883,6 +888,7 @@ test("checking a personal suggestion stops when learning is disabled or the brid
 test("a stale preferences file cannot enable learning in memory", () => windowTest(async f => {
   f.route(false)
   f.sender.confirmed_linkedin_sends_count = 150
+  await f.press("tab", "Outreach")
   await f.press("tick")
   await f.press("tab", "Settings")
   await f.press("cadence")
@@ -899,6 +905,7 @@ test("a stale preferences file cannot enable learning in memory", () => windowTe
 }))
 
 test("a stale confirmed count cannot enable learning or personalize a new suggestion", () => windowTest(async f => {
+  await f.press("tab", "Outreach")
   f.sender.confirmed_linkedin_sends_count = 100
   await f.press("tick")
   await f.press("tab", "Settings")
@@ -1060,6 +1067,7 @@ async function reviewAction(f: Desktop, action: string) {
     await reviewSam(f)
     return "smore_submit_linkedin_message"
   }
+  await f.press("tab", "Outreach")
   if (action === "enrollment") {
     assert.equal((await stageSam(f)).value.staged, 1)
     await f.press("batch")
@@ -1134,6 +1142,7 @@ for (const stage of ["draft", "poll"]) for (const change of ["member", "restored
 }
 
 test("a pending personal suggestion stays private if the confirmed count vanishes before polling", () => windowTest(async f => {
+  await f.press("tab", "Outreach")
   const tool = "smore_draft_linkedin_message"
   f.sender.confirmed_linkedin_sends_count = 100
   await f.press("tick")
@@ -1263,10 +1272,44 @@ test("refresh never carries an unsent reply over to another recipient", () => wi
   assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
 }))
 
+test("Inbox opens first, searches locally and shows the list beside the thread only when wide", () => windowTest(async f => {
+  assert.equal(f.control("tab").value, "Inbox")
+  assert.equal(f.control("tab-Needs reply").selected, true)
+  const counts = () => f.tree().find(w => w.key === "inboxFilter")!.children!.map(w => w.label)
+  assert.deepEqual(counts(), ["Needs reply (1)", "Waiting on them (0)", "Meeting booked (0)", "All (1)"])
+  const query = f.control("search").editor!
+  const reads = f.calls.length
+  query.SetText("no match")
+  assert.match(f.words(), /No matching conversations/)
+  assert.deepEqual(counts(), ["Needs reply (0)", "Waiting on them (0)", "Meeting booked (0)", "All (0)"])
+  query.SetText("sam")
+  assert.match(f.words(), /Sam Lee/)
+  assert.equal(f.calls.length, reads)
+  assert.ok(!f.tree(390).some(w => w.key === "reply:input"))
+  f.tree(864)
+  await flush()
+  const wide = f.tree(864, 780, true)
+  assert.ok(wide.some(w => w.key === "search"))
+  assert.ok(!wide.some(w => w.key === "back"))
+  const reply = wide.find(w => w.key === "reply:input")!.editor!
+  reply.SetText("A private draft")
+  const narrow = f.tree(390, 550)
+  assert.ok(narrow.some(w => w.key === "back"))
+  assert.ok(narrow.findIndex(w => w.key === "thread-scroll") > narrow.findIndex(w => w.key === "back"))
+  assert.ok(narrow.findIndex(w => w.key === "reply:input") > narrow.findIndex(w => w.key === "thread-scroll"))
+  assert.ok(!narrow.some(w => w.key === "search"))
+  assert.equal(f.control("reply:input").editor!.Text(), "A private draft")
+  assert.equal(f.sent("smore_get_linkedin_conversation").length, 1)
+  await f.press("back")
+  assert.equal(f.control("search").editor!.Text(), "sam")
+  assert.deepEqual(f.dispatched, [])
+}))
+
 test("inbox opens blank, binds the reply and preserves an interrupted submission across reload and sign-out", () => windowTest(async f => {
   f.route(true)
   await f.press("tab", "Inbox")
-  assert.deepEqual(f.control("inboxFilter").items?.map(v => v.id), ["Waiting on you", "All", "Done"])
+  assert.deepEqual(f.tree().find(w => w.key === "inboxFilter")!.children!.map(w => w.key),
+    ["tab-Needs reply", "tab-Waiting on them", "tab-Meeting booked", "tab-All"])
   const row = JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""])
   await f.press(row)
   assert.ok(f.words().includes("Original invitation"))
@@ -1328,6 +1371,7 @@ test("another client’s uncertain send holds the composer until refresh; recove
   await f.press("reload")
   assert.equal(f.queue().replies[0].receipt.state, "checking")
   f.responses.smore_get_linkedin_reply = () => status
+  await f.press("tab", "Outreach")
   await f.press("tick")
   assert.deepEqual(f.queue().replies[0].receipt, { state: "sent", receiptId: ack.reply_id, runId: ack.run_id })
   assert.equal(f.sent("smore_get_linkedin_reply").length, 3)
@@ -1335,6 +1379,12 @@ test("another client’s uncertain send holds the composer until refresh; recove
 }))
 
 type Desktop = ReturnType<typeof desktop>
+
+async function reloadOutreach(f: Desktop) {
+  await f.press("reload")
+  await f.press("tab", "Outreach")
+  await f.press("tick")
+}
 
 async function reviewSam(f: Desktop) {
   await f.press("tab", "Inbox")
@@ -1630,6 +1680,7 @@ for (const action of ["reply", "enrollment"]) {
     const tool = action === "reply" ? "smore_submit_linkedin_message" : "smore_append_linkedin_campaign"
     const receipt = { draft_id: "pending" }
     f.sender.confirmed_linkedin_sends_count = 100
+    await f.press("tab", "Outreach")
     await f.press("tick")
     await f.press("tab", "Settings")
     await f.press("learning")
@@ -1666,6 +1717,7 @@ for (const action of ["reply", "enrollment"]) {
     assert.doesNotMatch(JSON.stringify(f.queue()), /voice_confirmation|signal_context/)
     f.peer().disconnect()
     assert.ok((await f.turn()).ok)
+    await f.press("tab", "Outreach")
     await f.press("tick")
     if (action === "reply") await reviewSam(f)
     else await f.press("batch")
@@ -1675,8 +1727,7 @@ for (const action of ["reply", "enrollment"]) {
     assert.equal(f.sent(tool).length, 1)
     assert.notEqual(f.sent(tool)[0].idempotency_key, prior.key)
     assert.doesNotMatch(JSON.stringify(f.sent(tool)), /voice_confirmation|signal_context/)
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     assert.equal(f.sent(tool).length, 1)
     assert.equal(action === "reply" ? f.queue().replies[0].receipt.state : f.queue().cards[0].state, "checking")
   }))
@@ -1718,8 +1769,7 @@ for (const status of ["active", "paused", "off", "older", "unknown", "exception"
     else assert.equal((await f.turn("ollie_stage_sequence", requested)).ok, status === "off")
     f.refusals.delete(lookup)
     f.responses[lookup] = () => confirmed
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     const after = f.queue().activations[0]
     assert.equal(after.state, status === "paused" ? "blocked" : status === "off" ? "new" : "applied")
     if (status !== "off") assert.equal(after.key, entry.key)
@@ -1746,6 +1796,7 @@ for (const outcome of ["active", "paused", "unavailable", "off"]) {
       account_id, sender_urn, status: outcome, revision: 1, defaults_revision: 8, inherits: true, exceptions: null })
     f.peer().disconnect()
     assert.ok((await f.turn()).ok)
+    await f.press("tab", "Outreach")
     await f.press("tick")
     const recovered = f.queue().activations[0]
     assert.equal(recovered.key, prior.key)
@@ -1789,8 +1840,7 @@ for (const reason of ["older", "newer", "changed defaults", "unexpected defaults
     assert.equal(prior.state, reason === "newer" ? "applied" : "checking")
     assert.equal(prior.restage, undefined)
     if (reason === "late rejection") f.responses[lookup] = off
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     assert.equal(f.queue().activations[0].state, prior.state)
     assert.equal(f.queue().activations[0].key, prior.key)
     assert.equal(f.queue().activations[0].restage, undefined)
@@ -1829,8 +1879,7 @@ for (const status of ["active", "paused", "off", "inconclusive", "foreign", "unk
       return { account_id, sender_urn: status === "foreign" ? "other" : sender_urn, status, revision: 3,
         defaults_revision: 8, inherits: true, exceptions: null }
     }
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     const recovered = f.queue().activations[0]
     assert.equal(recovered.key, prior.key)
     assert.equal(recovered.state, status === "active" ? "applied" : ["paused", "off"].includes(status) ? "blocked" : "checking")
@@ -1857,8 +1906,7 @@ for (const later of ["checking", "applied", "blocked"]) {
     prior.detail = "The account changed. Ask Ollie to prepare a new sequence review."
     prior.restage = true
     writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: saved } }))
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     const args = { connection_id: f.sender.connection_id, defaults_revision: 8 }
     assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
     assert.equal((await f.turn("ollie_stage_sequence", args)).ok, false)
@@ -1896,6 +1944,7 @@ for (const status of ["active", "paused", "off", "offline"]) {
       }
       f.peer().disconnect()
       assert.ok((await f.turn()).ok)
+      await f.press("tab", "Outreach")
       await f.press("tick")
       assert.equal(f.queue().activations[0].state, status === "active" ? "applied" : status === "offline" ? "checking" : "blocked")
     } finally { pause.release(); await flush() }
@@ -1929,8 +1978,7 @@ for (const detail of [
     assert.equal(prior.state, "blocked")
     assert.equal(prior.key, f.sent(tool)[0].idempotency_key)
     writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: queue } }))
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     const people = "smore_list_linkedin_people"
     f.responses[people] = args => args.cursor ? { items: [{ linkedin_url: prior.profile_url, state: "invite_sent" }] } :
       { items: [], next_cursor: "another" }
@@ -1993,6 +2041,7 @@ for (const detail of [
     assert.equal(next.key, undefined)
     assert.deepEqual(next.review, prior.review)
     assert.equal((await stage()).ok, false)
+    await f.press("tab", "Outreach")
     await f.press("sequence:8")
     await f.press("cancel")
     assert.equal(f.sent(tool).length, 1)
@@ -2051,8 +2100,7 @@ for (const reason of ["changed sender", "checking", "enrolled", "different appro
     if (reason === "access") prior.detail = "Choose a LinkedIn sender you can use."
     if (reason === "stopped") prior.detail = "Outreach stopped for this person. Check the campaign in S’more."
     writeFileSync(f.path("queue"), JSON.stringify({ version: 1, sessions: { [f.session]: queue } }))
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     assert.equal((await stageSam(f)).value.staged, 0)
     assert.equal(f.queue().cards.length, 1)
     assert.equal(f.queue().cards[0].key, prior.key)
@@ -2068,14 +2116,14 @@ test("a confirmed per-account conflict needs fresh sequence previews and another
   assert.ok((await stage()).ok)
   const apply = f.responses[tool]
   f.responses[tool] = () => ({ defaults_revision: 8, results: [{ account_id, sender_urn: f.sender.member_urn, result: "conflict" }] })
+  await f.press("tab", "Outreach")
   await f.press("sequence:8")
   await f.press("confirm")
   const refused = f.queue().activations[0]
   assert.equal(refused.state, "blocked")
   assert.equal(refused.restage, true)
   f.responses[tool] = apply
-  await f.press("reload")
-  await f.press("tick")
+  await reloadOutreach(f)
   const previews = f.sent("smore_preview_linkedin_template").length
   assert.ok((await stage()).ok)
   assert.equal(f.sent("smore_preview_linkedin_template").length, previews + f.defaults.steps.length)
@@ -2097,6 +2145,7 @@ for (const code of ["revision_conflict", "rate_limited", "credits_required", "in
     assert.ok((await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })).ok)
     assert.ok((await stage()).ok)
     f.refusals.set(tool, code)
+    await f.press("tab", "Outreach")
     await f.press("sequence:8")
     await f.press("confirm")
     const refused = f.queue().activations[0]
@@ -2104,8 +2153,7 @@ for (const code of ["revision_conflict", "rate_limited", "credits_required", "in
     assert.match(refused.detail, code.includes("credits") ? /credit/ : code === "revision_conflict" ? /changed/i :
       code === "paused" ? /paused/ : /wait/i)
     f.refusals.delete(tool)
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     assert.equal(f.sent(tool).length, 1)
     assert.ok((await stage()).ok)
     await f.press("sequence:8")
@@ -2125,6 +2173,7 @@ for (const code of ["daily_limit", "outside_window", "ended_approval", "credits_
     const tool = "smore_append_linkedin_campaign"
     assert.equal((await stageSam(f)).value.staged, 1)
     f.refusals.set(tool, code)
+    await f.press("tab", "Outreach")
     await f.press("batch")
     await f.press("confirm")
     const refused = f.queue().cards[0]
@@ -2132,8 +2181,7 @@ for (const code of ["daily_limit", "outside_window", "ended_approval", "credits_
     assert.match(refused.detail, code.includes("credits") ? /credit/ : code === "paused" ? /paused/ :
       code === "daily_limit" ? /allowance/ : code === "ended_approval" ? /ended/ : /working hours/)
     f.refusals.delete(tool)
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     const people = f.responses.smore_list_linkedin_people
     f.responses.smore_list_linkedin_people = () => ({ items: [{ linkedin_url: f.lead.profile_url, state: "invite_queued" }] })
     assert.equal((await stageSam(f)).value.staged, 0)
@@ -2161,6 +2209,7 @@ test("uncertain sequence responses and row-level blocks cannot be staged over", 
   await f.turn("smore_preview_linkedin_template", { name: "after_accept", person_id: f.person_id })
   assert.ok((await stage()).ok)
   f.responses[tool] = () => { throw new Error("Offline") }
+  await f.press("tab", "Outreach")
   await f.press("sequence:8")
   await f.press("confirm")
   assert.equal(f.queue().activations[0].state, "checking")
@@ -2216,6 +2265,7 @@ for (const action of ["reply", "enrollment"]) for (const latest of ["missing", "
     const draft = "smore_draft_linkedin_message"
     const list = "smore_list_linkedin_connections"
     f.sender.confirmed_linkedin_sends_count = 100
+    await f.press("tab", "Outreach")
     await f.press("tick")
     await f.press("tab", "Settings")
     await f.press("learning")
@@ -2281,6 +2331,7 @@ async function optOutElsewhere(f: Desktop) {
 
 for (const action of ["reply", "enrollment"]) for (const timing of ["before confirmation", "during persistence"]) {
   test(`another window opting out ${timing} prevents ${action} learning`, () => windowTest(async f => {
+    await f.press("tab", "Outreach")
     const tool = action === "reply" ? "smore_submit_linkedin_message" : "smore_append_linkedin_campaign"
     f.sender.confirmed_linkedin_sends_count = 100
     await f.press("tick")
@@ -2394,7 +2445,10 @@ for (const action of ["reply", "enrollment"]) for (const change of ["opt-out", "
     assert.deepEqual(f.sent("smore_get_linkedin_reply"), [])
     await f.press("reload")
     if (action === "reply") await reviewSam(f)
-    else await f.press("batch")
+    else {
+      await f.press("tab", "Outreach")
+      await f.press("batch")
+    }
     if (change === "restored count") assert.match(f.words(), /only after confirmed delivery/)
     else assert.match(f.words(), /Learning is off/)
     assert.equal(attempts.length, 1)
@@ -2421,8 +2475,7 @@ for (const action of ["reply", "enrollment"]) {
     await f.press("confirm")
     assert.doesNotMatch(f.words(), /learning settings/)
     const key = f.sent(tool)[0].idempotency_key
-    await f.press("reload")
-    await f.press("tick")
+    await reloadOutreach(f)
     const q = f.queue()
     assert.equal(action === "reply" ? q.replies[0].key : q.enrollments[0].key, key)
     assert.equal(action === "reply" ? q.replies[0].receipt.state : q.cards[0].state, "checking")
@@ -2447,6 +2500,7 @@ for (const stage of ["draft", "poll"]) {
   }))
 
   test(`another window opting out prevents a personalized ${stage}`, () => windowTest(async f => {
+    await f.press("tab", "Outreach")
     f.sender.confirmed_linkedin_sends_count = 100
     await f.press("tick")
     await f.press("tab", "Settings")
@@ -2479,6 +2533,7 @@ for (const code of ["credits_required", "insufficient_credits", "daily_limit", "
     f.refusals.delete(tool)
     f.peer().disconnect()
     assert.ok((await f.turn()).ok)
+    await f.press("tab", "Outreach")
     await f.press("tick")
     const saved = f.queue().replies[0]
     assert.equal(saved.key, first.idempotency_key)
@@ -2941,6 +2996,7 @@ for (const change of ["an active poll", "a different member", "a different conne
 }
 
 test("overlapping refreshes share a pending enrollment check and release it after a timeout", () => windowTest(async f => {
+  await f.press("tab", "Outreach")
   const tool = "smore_list_linkedin_campaign_recipients"
   assert.equal((await stageSam(f)).value.staged, 1)
   await f.press("batch")
@@ -3011,6 +3067,7 @@ test("reconnect and a healthy receipt do not wait for four slow delivery checks"
     assert.ok(JSON.parse(f.peer().take(id) ?? "null")?.ok)
     assert.equal(f.queue().replies[4].receipt.state, "sent")
     assert.ok((await f.turn("smore_list_linkedin_people")).ok)
+    await f.press("tab", "Outreach")
     await f.press("tick")
     await f.press("tab", "Inbox")
     await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
@@ -3061,6 +3118,7 @@ test("one unavailable receipt leaves its lock intact while later conversations s
   assert.deepEqual(f.queue().replies[0], replies[0])
   assert.equal(f.queue().replies[1].receipt.state, "sent")
   unavailable = false
+  await f.press("tab", "Outreach")
   await f.press("tick")
   assert.deepEqual(f.sent(tool).map(r => r.reply_id), ["first", "second", "first"])
   assert.ok(f.queue().replies.every(r => r.receipt.state === "sent"))
@@ -3472,7 +3530,8 @@ test("an older hourly inbox page cannot undo a manual mark or restore the badge"
   assert.equal(f.badges.at(-1), 0)
   await f.press("back")
   assert.match(f.words(), /No one is waiting/)
-  await f.press("inboxFilter", "Done")
+  await f.press("tab-All")
+  assert.match(f.words(), /Done/)
   assert.match(f.words(), /Sam Lee/)
 }))
 
@@ -3817,7 +3876,10 @@ for (const action of ["reply", "enrollment", "sequence"]) for (const timing of [
     assert.deepEqual(f.sent(tool), [])
     assert.deepEqual(f.queue(), before)
     if (action === "reply") await reviewSam(f)
-    else await f.press(action === "sequence" ? "sequence:8" : "batch")
+    else {
+      await f.press("tab", "Outreach")
+      await f.press(action === "sequence" ? "sequence:8" : "batch")
+    }
     await f.press("cancel")
     assert.deepEqual(f.sent(tool), [])
   }))
@@ -3926,6 +3988,7 @@ for (const prior of ["refused", "none"]) for (const newer of [false, true]) {
     if (prior === "refused") {
       assert.ok((await f.turn(stage, args)).ok)
       f.responses[apply] = () => ({ defaults_revision: 8, results: [{ account_id, sender_urn: f.sender.member_urn, result: "conflict" }] })
+      await f.press("tab", "Outreach")
       await f.press("sequence:8")
       await f.press("confirm")
       assert.equal(f.queue().activations[0].restage, true)
@@ -5339,7 +5402,10 @@ for (const timing of ["initial lock", "OAuth renewal"]) {
       f.responses[list] = original
       await f.press("reload")
       if (action === "reply") await reviewSam(f)
-      else await f.press(action === "sequence" ? "sequence:8" : "batch")
+      else {
+        await f.press("tab", "Outreach")
+        await f.press(action === "sequence" ? "sequence:8" : "batch")
+      }
       await f.press("cancel")
       assert.deepEqual(f.sent(tool), [])
     }))
@@ -5455,6 +5521,7 @@ for (const [status, state, detail] of [
     if (status === "off") {
       assert.deepEqual(retry.value, { staged: true, defaults_revision: 8 })
       assert.deepEqual(f.queue().activations.filter(a => a.state === "new").map(a => a.sender), [connection_id])
+      await f.press("tab", "Outreach")
       await f.press("sequence:8")
       await f.press("cancel")
     } else assert.equal(retry.error, "revision_conflict")
@@ -5595,7 +5662,7 @@ for (const stage of ["before", "renewing", "returning"]) for (const change of ["
       assert.equal(f.tree().some(w => w.key === "reply:input"), false)
     }
     await f.press("back")
-    if (same) await f.press("inboxFilter", "Done")
+    if (same) await f.press("tab-All")
     assert.ok(f.words().includes(newer.body))
     assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
   }))
@@ -5902,6 +5969,7 @@ for (const outcome of ["checking", "applied", "saved paused", "different member"
     const count = f.sent(lookup).length
     for (let i = 0; i < 2; i++) {
       if (i) await reopenPeer(f)
+      await f.press("tab", "Outreach")
       await f.press("filter", "All")
       assert.doesNotMatch(f.words(), /Private/)
       if (f.tree().some(w => w.key === "sequence:8" && !w.disabled)) {

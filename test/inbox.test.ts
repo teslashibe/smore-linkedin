@@ -4,7 +4,7 @@ import type { Contract } from "../gui/core/types.ts"
 import {
   classifyRefusal, conversationKey, conversationName, conversationPreview, dispatchReply, filterConversations,
   inboxCounts, inboxFilters, listConversations, markConversation, messageLabel, pollReply, readThread, refreshInbox,
-  replyMode, reviewReply,
+  replyMode, reviewReply, inboxStage, inboxTime, searchConversations,
 } from "../gui/inbox.ts"
 import type { Conversation, Message, ReplyArgs } from "../gui/inbox.ts"
 
@@ -76,7 +76,7 @@ test("the selected sender's entire inbox follows opaque cursors, preserving orde
   assert.deepEqual(f.calls.at(-1), [list, { ...listArgs, cursor: "another" }])
   assert.notEqual(conversationKey(accepted), conversationKey(second))
   assert.notEqual(conversationKey(row), conversationKey({ ...row, sender_urn: "another" }))
-  assert.equal(inboxCounts(result)["Waiting on you"], count)
+  assert.equal(inboxCounts(result)["Needs reply"], count)
 })
 
 test("overlapping inbox pages preserve uncertain delivery and refuse conflicting identities or anchors", async () => {
@@ -109,22 +109,52 @@ test("a missing sender, foreign rows and malformed or cycling pages never produc
   assert.equal(f.calls.length, 3)
 })
 
-test("explicit marks and server needs_reply drive the three filters and badge", () => {
+test("the four views count matching stages and keep done conversations in All", () => {
   const waiting: Conversation = { ...row, conversation_state: "waiting_on_us", needs_reply: false }
   const done: Conversation = { ...row, conversation_state: "done" }
   const sent: Conversation = { ...row, needs_reply: false, last_message: message(3, "outbound") }
   const booked: Conversation = { ...sent, conversation_state: "meeting_booked" }
   const rows = [waiting, done, sent, row, booked]
-  assert.deepEqual(inboxFilters, ["Waiting on you", "All", "Done"])
-  assert.deepEqual(filterConversations(rows, "Waiting on you"), [waiting, row])
-  assert.deepEqual(filterConversations(rows, "Done"), [done])
+  assert.deepEqual(inboxFilters, ["Needs reply", "Waiting on them", "Meeting booked", "All"])
+  assert.deepEqual(filterConversations(rows, "Needs reply"), [waiting, row])
+  assert.deepEqual(filterConversations(rows, "Waiting on them"), [sent])
+  assert.deepEqual(filterConversations(rows, "Meeting booked"), [booked])
+  assert.equal(inboxStage({ ...booked, needs_reply: true }), "Meeting booked")
+  assert.equal(inboxStage(done), "Done")
   assert.deepEqual(filterConversations(rows, "All"), rows)
-  assert.deepEqual(inboxCounts(rows), { "Waiting on you": 2, All: 5, Done: 1 })
-  assert.deepEqual(inboxCounts([]), { "Waiting on you": 0, All: 0, Done: 0 })
+  assert.deepEqual(inboxCounts(rows), { "Needs reply": 2, All: 5, "Meeting booked": 1, "Waiting on them": 1 })
+  assert.deepEqual(inboxCounts([]), { "Needs reply": 0, All: 0, "Meeting booked": 0, "Waiting on them": 0 })
   assert.equal(conversationName(row), "Sam Lee")
   assert.equal(conversationName({ ...row, person: null }), recipient)
   assert.equal(conversationPreview(sent), "You: Message 3")
   assert.equal(conversationPreview({ ...row, last_message: message(3, "inbound", { body: "", has_attachment: true }) }), "Reply: Attachment")
+})
+
+test("no waiting state is inferred from an invitation, pending send, system message or missing direction", () => {
+  for (const last_message of [undefined, message(2, "unknown"), message(2, "inbound"), message(0, "outbound"),
+    message(2, "outbound", { provenance: "invitation" }), message(2, "outbound", { kind: "system" })]) {
+    const item = { ...row, needs_reply: false, last_message, invitation_context: invitation,
+      pending: [{ kind: "reply", state: "queued", body: "ok", queued_at: when(4) }] }
+    assert.equal(inboxStage(item), undefined)
+    assert.deepEqual(filterConversations([item], "All"), [item])
+  }
+})
+
+test("search counts names and companies, excludes message content and tolerates missing profiles", () => {
+  const rows = [row, { ...row, person: null }]
+  for (const query of [" sAm ", "LEE", "EXamp"]) assert.deepEqual(searchConversations(rows, query), [row])
+  assert.equal(searchConversations(rows, "Message").length, 0)
+  assert.equal(inboxCounts(searchConversations(rows, " ")).All, 2)
+})
+
+test("inbox dates use local calendar days and compact clock labels", () => {
+  const now = new Date(2026, 11, 30, 23)
+  const time = (day: number) => new Date(2026, 11, day, 15, 5).toISOString()
+  assert.equal(inboxTime(time(30), false, now), "3:05 PM")
+  assert.equal(inboxTime(time(24), false, now), "Thu 3:05 PM")
+  assert.equal(inboxTime(time(23), false, now), "Dec 23")
+  assert.equal(inboxTime(time(30), true, now), "Wed, Dec 30, 3:05 PM")
+  assert.equal(inboxTime("invalid"), "")
 })
 
 test("history reverses the complete newest-first stream once, keeping equal timestamps in server order", async () => {
@@ -352,9 +382,9 @@ test("mark done and waiting on you use the mark field and reflect the server's m
   assert.equal(done.needs_reply, false)
   assert.equal(done.conversation_state_by, "Owner")
   assert.equal(row.needs_reply, true)
-  assert.deepEqual(inboxCounts([done]), { "Waiting on you": 0, All: 1, Done: 1 })
+  assert.deepEqual(inboxCounts([done]), { "Needs reply": 0, All: 1, "Meeting booked": 0, "Waiting on them": 0 })
   const waiting = await markConversation(f.api, done, "waiting_on_us")
-  assert.deepEqual(inboxCounts([waiting]), { "Waiting on you": 1, All: 1, Done: 0 })
+  assert.deepEqual(inboxCounts([waiting]), { "Needs reply": 1, All: 1, "Meeting booked": 0, "Waiting on them": 0 })
   assert.deepEqual(f.calls, ["done", "waiting_on_us"].map(value =>
     [mark, { sender_urn: sender.member_urn, conversation_urn: urn, mark: value }]))
   const mismatch = fixture([{ ...marked, conversation_urn: "other", conversation_state: "done" }])

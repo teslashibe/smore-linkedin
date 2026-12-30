@@ -35,6 +35,7 @@ export interface Panel {
   tab: Tab
   filter: Filter
   inboxFilter: InboxFilter
+  search: Editor
   cards: Card[]
   activations: Activation[]
   conversations: Conversation[]

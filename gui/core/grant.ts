@@ -153,6 +153,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
   const version = () => session?.Get().generation ?? 0
   const full = [...new Set(blueprint.scopes)]
   const required = full.filter(scope => !blueprint.optionalScopes?.includes(scope))
+  const supportsLimited = required.length > 0 && required.length < full.length && required.every(scope => scope.endsWith(":read"))
   let phase: Phase = "signed_out"
   let pending: Pending | undefined
   let listener: Listener | undefined
@@ -299,8 +300,8 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
     if (!code) return show("waiting", "Paste the complete return address from this sign-in.")
     pending = undefined
     listener?.stop()
-    if (code === "invalid_scope") return show("signed_out", request.scopes.length > required.length
-      ? "Some permissions are unavailable. Choose Read-only sign-in to view your inbox and outreach."
+    if (code === "invalid_scope") return show("signed_out", supportsLimited && request.scopes.length > required.length
+      ? "Some permissions are unavailable. Choose Read-only sign-in to continue."
       : "This workspace doesn’t offer the required permissions. Check access with your S’more admin.")
     if (code === "denied") return show("signed_out", "Access was declined.")
     show("waiting", "Finishing sign-in…")
@@ -335,7 +336,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
     const attempt = reset()
     const scopes = mode === "full" ? full : mode === "limited" ? required : []
     if (!scopes.length || scopes.some(scope => !scope || /\s/.test(scope)) ||
-        (mode === "limited" && required.length === full.length)) {
+        (mode === "limited" && !supportsLimited)) {
       return show("error", "Check the permissions for this sign-in option.")
     }
     show("waiting", "Opening sign-in…")
@@ -375,12 +376,23 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
   }
 
   function validWorkspace(value: string) {
-    return /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
+    return typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
+  }
+
+  function lookup() {
+    const config = blueprint.workspaceDiscovery
+    const scopes = credential?.scopes
+    if (camp !== undefined || !config || !scopes || !config.scope.endsWith(":read") || !scopes.includes(config.scope) ||
+        !/^smore_(get|list)_[a-z0-9_]+$/.test(config.tool) ||
+        blueprint.toolScopes?.[config.tool]?.some(scope => !scopes.includes(scope)) ||
+        blueprint.permits?.(config.tool, scopes) === false) return
+    return config
   }
 
   async function discover(identify: (result: unknown, base: string) => string, verify: () => Promise<unknown>) {
-    if (!aligned() || camp !== undefined || phase !== "workspace" || discovering || !credential || credential.workspace ||
-        !credential.scopes.includes("linkedin:outreach:read")) return
+    if (!aligned() || phase !== "workspace" || discovering || !credential || credential.workspace) return
+    const config = lookup()
+    if (!config) return
     const attempt = revision
     discovering = true
     try {
@@ -389,7 +401,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
       const answer = await http.FetchAsync({
         url: resource, method: "POST", timeout: 30,
         headers: { Authorization: `Bearer ${credential.access}`, Accept: "application/json, text/event-stream" },
-        json: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "smore_list_linkedin_connections", arguments: {} } },
+        json: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: config.tool, arguments: config.arguments ?? {} } },
       })
       if (!current(attempt)) return
       if (answer.status === 401) return expire()
@@ -511,7 +523,8 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
   }
 
   const subscription = session?.Changed?.Connect(sync)
-  return { start, accept, reopen, restore, choose, discover, signOut, post, rebind, aligned, openAccount,
+  return { start, accept, reopen, restore, choose, discover, signOut, post, rebind, aligned, openAccount, supportsLimited,
+    get canDiscover() { sync(); return !!camp || !!lookup() },
     dispose() { subscription?.Disconnect(); return reset() },
     get camp() { return camp },
     cancel() { sync(); if (phase === "waiting") return signOut() },

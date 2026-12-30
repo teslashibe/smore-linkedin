@@ -1,6 +1,6 @@
 import type { BeforeSend, Contract, Dispatch, Receipt } from "./core/types"
 
-export const inboxFilters = ["Waiting on you", "All", "Done"] as const
+export const inboxFilters = ["Needs reply", "Waiting on them", "Meeting booked", "All"] as const
 export type InboxFilter = typeof inboxFilters[number]
 export type InboxSender = { connection_id: string; member_urn?: string; can_send?: boolean }
 type InboxGuard = { start(): void; beforeSend: BeforeSend }
@@ -112,23 +112,46 @@ export function conversationPreview(row: Conversation) {
   return `${messageLabel(message)}: ${text}`
 }
 
-function category(row: Conversation): InboxFilter {
+export function inboxStage(row: Conversation): Exclude<InboxFilter, "All"> | "Done" | undefined {
+  if (row.conversation_state === "meeting_booked") return "Meeting booked"
   if (row.conversation_state === "done") return "Done"
-  if (row.conversation_state === "waiting_on_us" || row.needs_reply) return "Waiting on you"
-  return "All"
+  if (row.conversation_state === "waiting_on_us" || row.needs_reply) return "Needs reply"
+  const last = row.last_message
+  if (last?.direction === "outbound" && last.kind === "human" && last.provenance !== "invitation" &&
+      last.urn !== row.invitation_context?.provider_message_urn) return "Waiting on them"
+}
+
+export function searchConversations(rows: readonly Conversation[], query: string) {
+  const term = query.trim().toLowerCase()
+  return term ? rows.filter(row => [row.person?.name, row.person?.first_name, row.person?.company]
+    .some(field => field?.toLowerCase().includes(term))) : rows
 }
 
 export function filterConversations(rows: readonly Conversation[], filter: InboxFilter) {
-  return rows.filter(row => filter === "All" || category(row) === filter)
+  return rows.filter(row => filter === "All" || inboxStage(row) === filter)
 }
 
 export function inboxCounts(rows: readonly Conversation[]): Record<InboxFilter, number> {
-  const counts = { "Waiting on you": 0, All: rows.length, Done: 0 }
+  const counts = { "Needs reply": 0, "Waiting on them": 0, "Meeting booked": 0, All: rows.length }
   for (const row of rows) {
-    const filter = category(row)
-    if (filter !== "All") counts[filter]++
+    const filter = inboxStage(row)
+    if (filter && filter !== "Done") counts[filter]++
   }
   return counts
+}
+
+export function inboxTime(value: string, thread = false, now = new Date()) {
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return ""
+  const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())
+  const age = (day(now) - day(date)) / 86400000
+  const weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][date.getDay()]
+  const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][date.getMonth()]
+  const calendar = `${month} ${date.getDate()}`
+  const hour = date.getHours()
+  const time = `${hour % 12 || 12}:${String(date.getMinutes()).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`
+  if (thread) return `${weekday}, ${calendar}, ${time}`
+  return age < 1 ? time : age < 7 ? `${weekday} ${time}` : calendar
 }
 
 type Page<T> = {
