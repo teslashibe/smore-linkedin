@@ -89,12 +89,16 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
       row(button("reopen", "Open again", { primary: true, disabled: !state.waiting }),
         button("paste", "Paste return address", { disabled: !state.waiting }), button("cancel", "Cancel")),
     ])
+    if (state.phase === "workspace" && !state.campWorkspace) return card("workspace", [
+      title(state.authMessage ? "Workspace unavailable" : "Checking your workspace…"),
+      state.authMessage ? note(state.authMessage) : null,
+      row(state.authMessage ? button("choose", "Try again", { primary: true }) : null, button("cancel", "Sign out")),
+    ])
     if (state.phase === "workspace") return card("workspace", [
       title("Choose your workspace"),
-      note(state.authMessage || (state.campWorkspace ? "Confirm that your browser approval matches this Camp workspace." :
-        "Copy the workspace ID from S’more Settings → General in the workspace you approved.")),
+      note(state.authMessage || "Confirm that your browser approval matches this Camp workspace."),
       state.campWorkspace ? body(state.campWorkspace) : null,
-      row(button("choose", state.campWorkspace ? "Use Camp workspace" : "Enter workspace ID", { primary: true }), button("cancel", "Sign out")),
+      row(button("choose", "Use Camp workspace", { primary: true }), button("cancel", "Sign out")),
     ])
     if (state.campWorkspace === null) return card("sign-in", [
       title("Sign in to S’more"), note("Sign in to Camp and choose a workspace to connect LinkedIn."),
@@ -103,8 +107,8 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
     return card("sign-in", [
       title("Sign in to S’more"), note("Review the leads Ollie finds and answer your LinkedIn messages here."),
       state.authMessage ? notice(state.authMessage) : null,
-      row(button("signIn", "Sign in", { primary: true }), button("limited", "Limited sign-in")),
-      caption("Limited sign-in requests read access to LinkedIn outreach, activity and inbox."),
+      row(button("signIn", "Full sign-in", { primary: true }), button("limited", "Read-only sign-in")),
+      caption("Choose Full sign-in to send replies and approve outreach. Read-only lets you browse your inbox and activity."),
     ])
   }
 
@@ -322,6 +326,10 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
       row(state.canConnect ? button("connect", "Connect LinkedIn in S’more", { primary: true, icon: "arrow-up-right" }) :
         button("settings", "Open S’more Settings", { icon: "arrow-up-right" }), button("reload", "Reload")),
     ])
+    if (!state.sender && state.tab !== "Settings" && state.senders.length <= 4) return card("sender", [
+      title("Choose a LinkedIn sender"),
+      ...state.senders.map(s => button("sender", s.display_name + (s.can_send ? "" : " · View only"), { id: s.connection_id })),
+    ])
     return card("sender", [
       title("LinkedIn sender"),
       ui.select({
@@ -365,7 +373,8 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
       ]),
       card("workspace", [
         title("S’more workspace"), body(state.workspace),
-        state.limited ? note("Some actions may require more permissions. Sign out and sign in again to request full access.") : null,
+        state.readOnly ? note("You signed in with read-only access. To send replies or approve outreach, sign out and choose Full sign-in.") :
+          state.limited ? note("Some actions may require more permissions. Sign out and sign in again to request full access.") : null,
         row(button("workspace", "Switch workspace"), button("signOut", "Sign out")),
       ]),
     ])
@@ -396,7 +405,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act):
     const key = !live ? state.phase : selected ? conversationKey(selected) : state.editing?.row_id ??
       `${state.tab}:${state.sender?.connection_id}:${state.filter}:${state.inboxFilter}`
     return ui.col({ key: "panel", grow: 1, minH: 0, w: "full", fill: t.surface, gap: space.m, pad: space.l }, [
-      row(heading(blueprint.name), live && state.limited ? ui.badge({ text: "Limited access", variant: "warning" }) : null,
+      row(heading(blueprint.name), live && state.limited ? ui.badge({ text: state.readOnly ? "Read-only session" : "Limited access", variant: "warning" }) : null,
         state.busy ? caption("Working…") : null),
       live && state.sender ? caption(`Sender: ${state.sender.display_name}${state.sender.can_send ? "" : " · View only"}`) : null,
       live && state.waitingForOllie ? notice("Reconnect Ollie in Camp Team to check saved approvals and resume sending.") : null,

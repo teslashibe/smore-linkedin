@@ -20,6 +20,7 @@ export interface Panel {
   waitingForOllie: boolean
   removalFailed: boolean
   limited: boolean
+  readOnly?: boolean
   workspace: string
   settings: Settings
   senders: SenderChoice[]

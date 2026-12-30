@@ -3,7 +3,7 @@ import ui from "@opencode/ui"
 import type { BeforeSend, Blueprint, Contract as API, Dispatch, Teammate } from "./types"
 import { Grant, loopback, origin, type CampAccount } from "./grant"
 import { Transport } from "./transport"
-import { Contract, Refusal } from "./contract"
+import { Contract, linkedInWorkspace, Refusal } from "./contract"
 import { Folder } from "./ledger"
 import { OllieFolder, pendingTargeting } from "./ollieFolder"
 import { Tick } from "./tick"
@@ -472,9 +472,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       return
     }
     if (action === "choose") {
-      const id = auth.camp?.workspaceId ?? await dialog.PromptAsync({ title: "Workspace ID", body: "Copy the approved workspace ID from S’more Settings → General." })
-      if (id && current()) await auth.choose(id.trim().toLowerCase(), api.tools)
-      return
+      return auth.camp ? auth.choose(auth.camp.workspaceId, api.tools) : auth.discover(linkedInWorkspace, api.tools)
     }
     if (!ready()) return
     if (action === "signOut") return auth.signOut()
@@ -607,7 +605,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
         const accounts = await readAccounts(id)
         if (accounts.chosen?.member_urn !== selected.member_urn) throw new Refusal("connection_required")
         const verify = guardSender(accounts.chosen)
-        await persistSettings({ ...settings, channel: { ...settings.channel, sender: id } }, false, verify)
+        if (!standalone || !auth.readOnly) {
+          await persistSettings({ ...settings, channel: { ...settings.channel, sender: id } }, false, verify)
+        }
         if (!ready()) return
         committedSender(accounts, verify)
         await refreshSender()
@@ -662,7 +662,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     load, state, current, editable, close, target, location,
     dictate: () => act("dictate"),
     view(view: View) {
-      Object.assign(state, { phase: auth.phase, authMessage: auth.message, limited: auth.limited, waiting: auth.waiting,
+      Object.assign(state, { phase: auth.phase, authMessage: auth.message, limited: auth.limited, readOnly: auth.readOnly, waiting: auth.waiting,
         removalFailed: auth.removalFailed, campWorkspace: auth.camp === null ? null : auth.camp?.workspaceId })
       return LinkedInView(ui, Tokens(view.dark), state, act)
     },
@@ -743,6 +743,10 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
       const gate = !routed && auth.phase !== "ready" ? { directory: "", id: "" } : undefined
       const local: Location | undefined = server.IsLocal() && (!routed || routed.serverId === "local") ?
         owner ?? (routed?.directory ? routed : gate) : undefined
+      if (local && auth.phase === "workspace" && auth.camp === undefined && !auth.message && !auth.workspace) {
+        const client = Contract(blueprint, Transport(auth, () => !disposed && server.IsLocal()))
+        void auth.discover(linkedInWorkspace, client.tools)
+      }
       const next = local ? JSON.stringify([local.directory, local.id, revision, auth.workspace, !!local.member]) : ""
       if (!force && next === scope) return redraw()
       scope = next

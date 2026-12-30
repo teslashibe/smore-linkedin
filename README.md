@@ -6,11 +6,11 @@ Ask **Ollie** in Camp Team to find people who fit your ideal customer profile, s
 
 If Camp already includes S’more LinkedIn, open a local chat and choose `/smore-linkedin` in the header or use the shortcut. For a development installation, run `sh install.sh` from this checkout, then open Desktop and review the plugin permissions. `sh install.sh --uninstall` removes the link to this checkout. Camp provides `openwork-python` for browser sign-in, Ollie’s local connection and file access.
 
-1. Sign in to Camp and select a workspace. In the LinkedIn panel, choose **Sign in** and approve the same workspace in your browser. If the callback fails, select **Paste return address** and paste the complete return address there.
-2. Select **Use Camp workspace** and check that the workspace ID matches the one you approved. If you’re using the plugin without Camp, select **Enter workspace ID** and copy the ID from **S’more Settings → General**. The plugin verifies access before opening the inbox.
-3. In the panel’s **Settings**, choose a connected LinkedIn sender. If none are available, follow **Connect LinkedIn in S’more**, then reload. Check the sender’s working hours, time zone and account limits. **Edit in S’more Settings** opens the website.
+1. Choose **Full sign-in** to send replies and approve outreach, or **Read-only sign-in** to browse your inbox and activity. Approve your workspace in the browser. If the browser can’t return to the sidebar, select **Paste return address** and paste the complete return address there.
+2. In Camp, approve the workspace you selected in Camp and choose **Use Camp workspace**. The standalone plugin finds the workspace you approved automatically. If it can’t verify access, choose **Try again**.
+3. Choose a connected LinkedIn sender. A standalone read-only session keeps this choice in memory. To change senders, open **Settings**. If none are available, follow **Connect LinkedIn in S’more**, then reload. Check the sender’s working hours, time zone and account limits. **Edit in S’more Settings** opens the website.
 
-Full sign-in requests LinkedIn outreach read, send and cancel permissions, activity and inbox read access, automation write and approval, outbound list read access and research read access. Some actions require workspace administrator approval or enabled features. **Limited sign-in** requests only the three LinkedIn read permissions. You can still review stored conversations when a fresh check is unavailable.
+Full sign-in requests LinkedIn outreach read, send and cancel permissions, activity and inbox read access, automation write and approval, outbound list read access and research read access. Some actions require workspace administrator approval or enabled features. **Read-only sign-in** requests only the three LinkedIn read permissions. You can still review stored conversations when a fresh check is unavailable.
 
 ## Work with Ollie
 

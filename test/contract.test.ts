@@ -5,7 +5,7 @@ import { test } from "node:test"
 import { blueprint as linkedin } from "../gui/blueprint.ts"
 import { Grant, loopback, origin, type CampAccount } from "../gui/core/grant.ts"
 import { Transport, pollReceipt } from "../gui/core/transport.ts"
-import { Contract, Refusal, refusal } from "../gui/core/contract.ts"
+import { Contract, linkedInWorkspace, Refusal, refusal } from "../gui/core/contract.ts"
 import type { Blueprint, RpcRequest, Result, Session } from "../gui/core/types.ts"
 
 const space = "11111111-2222-3333-4444-555555555555"
@@ -67,7 +67,7 @@ function fixture(blueprint = spec, account?: () => CampAccount | null | undefine
     await grant.choose(space, api.tools)
     assert.equal(grant.phase, "ready")
   }
-  return { grant, api, vault, links, requests, options, ready, secrets,
+  return { grant, api, vault, links, requests, options, ready, secrets, http,
     stopped: () => stopped, expire: () => expire(), browser: (url: string) => accept(url) }
 }
 
@@ -215,6 +215,61 @@ test("wrong workspaces and missing required consent never enable calls or persis
   }
 })
 
+test("the approved workspace must pass the normal verification before it is saved", async () => {
+  const f = fixture(linkedin)
+  f.options.scope = readScopes.join(" ")
+  await f.grant.start("limited")
+  await f.grant.accept(callback)
+  const fetch = f.http.FetchAsync
+  const listing = { connections: [], connect_url: `${origin()}/app/settings?workspace_id=${space}&platform=linkedin` }
+  Object.assign(f.http, { async FetchAsync(req: HttpRequest) {
+    if (req.json?.method !== "tools/call") return fetch(req)
+    return { ok: true, ...success(req.json, { content: [{ type: "text", text: JSON.stringify(listing) }] }) }
+  } })
+  f.options.forbidden = true
+  await f.grant.discover(linkedInWorkspace, f.api.tools)
+  assert.equal(f.grant.phase, "workspace")
+  assert.equal(f.grant.workspace, "")
+  assert.equal(JSON.parse([...f.vault.values()][0]).workspace, "")
+  assert.equal(f.requests.at(-1)?.headers?.["X-Workspace-ID"], space)
+  f.options.forbidden = false
+  await f.grant.discover(linkedInWorkspace, f.api.tools)
+  assert.equal(f.grant.phase, "ready")
+  assert.equal(f.grant.readOnly, true)
+  assert.equal(JSON.parse([...f.vault.values()][0]).workspace, space)
+})
+
+test("a workspace lookup cannot complete after sign-out or run for a Camp account", async () => {
+  const f = fixture(linkedin)
+  await f.grant.start()
+  await f.grant.accept(callback)
+  const fetch = f.http.FetchAsync
+  const gate = Promise.withResolvers<void>()
+  let calls = 0
+  Object.assign(f.http, { async FetchAsync(req: HttpRequest) {
+    if (req.url !== resource) return fetch(req)
+    calls++
+    await gate.promise
+    return { ok: true, ...success(req.json, { structuredContent: { connections: [],
+      connect_url: `${origin()}/app/settings?platform=linkedin&workspace_id=${space}` } }) }
+  } })
+  const pending = f.grant.discover(linkedInWorkspace, f.api.tools)
+  await f.grant.discover(linkedInWorkspace, f.api.tools)
+  await assert.rejects(f.api.tools(), is("signed_out"))
+  await f.grant.signOut()
+  gate.resolve()
+  await pending
+  assert.equal(calls, 1)
+  assert.equal(f.grant.phase, "signed_out")
+  assert.equal(f.vault.size, 0)
+  const camp = fixture(linkedin, () => ({ profile: "test", workspaceId: space }))
+  await camp.grant.start()
+  await camp.grant.accept(callback)
+  await camp.grant.discover(linkedInWorkspace, camp.api.tools)
+  assert.equal(camp.grant.phase, "workspace")
+  assert.equal(camp.requests.filter(r => r.url === resource).length, 0)
+})
+
 test("full consent can yield a partial grant with just the advertised and authorized tools", async () => {
   const f = fixture(linkedin)
   f.options.scope = [...readScopes, "linkedin:outreach:send", "linkedin:automation:write"].join(" ")
@@ -246,7 +301,7 @@ test("limited sign-in is an explicit choice after a refused full request and nev
   await f.grant.start()
   await f.grant.accept(callback.replace(`code=${code}`, "error=invalid_scope"))
   assert.equal(f.grant.phase, "signed_out")
-  assert.match(f.grant.message, /limited sign-in/)
+  assert.match(f.grant.message, /Read-only sign-in/)
   assert.equal(f.links.length, 1)
   assert.equal(f.requests.length, 1)
   await f.grant.start("limited")

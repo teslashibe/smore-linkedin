@@ -163,6 +163,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
   let writes = Promise.resolve()
   let message = ""
   let removePending = false
+  let discovering = false
   let camp = account()
 
   function publish(signedOut: boolean) {
@@ -213,6 +214,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
 
   function reset() {
     revision++
+    discovering = false
     listener?.stop()
     listener = undefined
     pending = undefined
@@ -298,7 +300,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
     pending = undefined
     listener?.stop()
     if (code === "invalid_scope") return show("signed_out", request.scopes.length > required.length
-      ? "Some permissions are unavailable. Choose limited sign-in to request only the required permissions."
+      ? "Some permissions are unavailable. Choose Read-only sign-in to view your inbox and outreach."
       : "This workspace doesn’t offer the required permissions. Check access with your S’more admin.")
     if (code === "denied") return show("signed_out", "Access was declined.")
     show("waiting", "Finishing sign-in…")
@@ -376,6 +378,34 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
     return /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
   }
 
+  async function discover(identify: (result: unknown, base: string) => string, verify: () => Promise<unknown>) {
+    if (!aligned() || camp !== undefined || phase !== "workspace" || discovering || !credential || credential.workspace ||
+        !credential.scopes.includes("linkedin:outreach:read")) return
+    const attempt = revision
+    discovering = true
+    try {
+      if (message) show("workspace")
+      if (!current(attempt)) return
+      const answer = await http.FetchAsync({
+        url: resource, method: "POST", timeout: 30,
+        headers: { Authorization: `Bearer ${credential.access}`, Accept: "application/json, text/event-stream" },
+        json: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "smore_list_linkedin_connections", arguments: {} } },
+      })
+      if (!current(attempt)) return
+      if (answer.status === 401) return expire()
+      const body = answer.json
+      if (!answer.ok || body?.jsonrpc !== "2.0" || body.id !== 1 || "error" in body || !("result" in body)) throw new Error()
+      const workspace = identify(body.result, base)
+      if (!validWorkspace(workspace)) throw new Error()
+      discovering = false
+      return choose(workspace, verify)
+    } catch {
+      if (!current(attempt)) return
+      discovering = false
+      show("workspace", "Couldn’t find the workspace you approved. Try again or sign in again.")
+    }
+  }
+
   async function choose(workspace: string, verify: () => Promise<unknown>) {
     if (!aligned() || !credential || credential.workspace || phase !== "workspace") return
     if (!validWorkspace(workspace) || (camp && workspace !== camp.workspaceId)) {
@@ -392,7 +422,8 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
       if (!current(attempt)) return
       credential = { ...credential, workspace: "" }
       revision++
-      show("workspace", "Check the approved workspace ID and access, then try again.")
+      show("workspace", camp ? "Check that you approved this Camp workspace, then try again." :
+        "Couldn’t verify access to the approved workspace. Try again or sign in again.")
     }
   }
 
@@ -480,7 +511,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
   }
 
   const subscription = session?.Changed?.Connect(sync)
-  return { start, accept, reopen, restore, choose, signOut, post, rebind, aligned, openAccount,
+  return { start, accept, reopen, restore, choose, discover, signOut, post, rebind, aligned, openAccount,
     dispose() { subscription?.Disconnect(); return reset() },
     get camp() { return camp },
     cancel() { sync(); if (phase === "waiting") return signOut() },
@@ -488,6 +519,7 @@ export function Grant(blueprint: Blueprint, secrets: SecretsService, http: HttpS
     get phase() { sync(); return phase }, get revision() { sync(); return revision }, get message() { sync(); return message },
     get waiting() { sync(); return !!pending }, get workspace() { sync(); return credential?.workspace ?? "" },
     get scopes() { sync(); return credential?.scopes.slice() ?? [] },
+    get readOnly() { sync(); return !!credential && credential.scopes.every(scope => scope.endsWith(":read")) },
     get limited() {
       sync()
       const granted = credential?.scopes

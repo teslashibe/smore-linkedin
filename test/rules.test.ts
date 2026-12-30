@@ -378,6 +378,84 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     sent: (name: string) => calls.filter(c => c.json.params.name === name).map(c => c.json.params.arguments) }
 }
 
+async function standaloneApproval() {
+  const f = desktop("/local", true)
+  const contracts = f.ctx.GetService("Contracts")
+  const services = f.ctx.GetService("Secrets")
+  let saved = JSON.stringify({ resource: f.resource, workspace: "", scopes: blueprint.scopes.slice(0, 3),
+    client: "native", access: f.access, refresh: f.refresh })
+  Object.assign(contracts, { Use: () => ({ Get: () => null, Changed: { Connect: () => ({ Disconnect() {} }) } }) })
+  Object.assign(services, {
+    GetAsync: async () => saved,
+    SetAsync: async (_: string, value: string) => { saved = value; return true },
+  })
+  const url = `https://app.makesmores.com/app/settings?platform=linkedin&workspace_id=${f.workspaceId}`
+  f.responses.smore_list_linkedin_connections = () => ({ connections: [f.sender], connect_url: url })
+  const setup = await loadPanel()
+  return { ...f, url, saved: () => JSON.parse(saved), async mount() { setup(f.ctx); f.route(false); await flush() } }
+}
+
+test("standalone approval opens the verified workspace without asking for an ID", async () => {
+  const f = await standaloneApproval()
+  await f.mount()
+  try {
+    assert.equal(f.saved().workspace, f.workspaceId)
+    assert.equal(f.calls[0].json.method, "tools/call")
+    assert.deepEqual(f.calls[0].json.params, { name: "smore_list_linkedin_connections", arguments: {} })
+    assert.equal(f.calls[0].headers?.["X-Workspace-ID"], undefined)
+    assert.equal(f.calls[1].json.method, "tools/list")
+    assert.ok(f.calls.slice(1).every(r => r.headers?.["X-Workspace-ID"] === f.workspaceId))
+    assert.equal(f.sent("smore_list_linkedin_conversations").length, 1)
+    assert.doesNotMatch(f.words(), /workspace ID/i)
+    assert.equal(f.links.length, 0)
+  } finally { f.dispose() }
+})
+
+test("standalone read-only access can choose a sender without writing a preference", async () => {
+  const f = await standaloneApproval()
+  const second = { ...f.sender, connection_id: "other", display_name: "Second", member_urn: "urn:li:fsd_profile:other" }
+  f.responses.smore_list_linkedin_connections = () => ({ connections: [second, f.sender], connect_url: f.url })
+  let writes = 0
+  Object.assign(f.ctx.GetService("Workspace"), { async WriteFileAsync() { writes++; return { ok: false } } })
+  await f.mount()
+  try {
+    assert.equal(f.sent("smore_list_linkedin_conversations").length, 0)
+    assert.match(f.words(), /Second · View only/)
+    await f.press("sender:" + f.sender.connection_id)
+    assert.equal(writes, 0)
+    assert.match(f.words(), /Sender: Pat Morgan · View only/)
+    assert.equal(f.sent("smore_list_linkedin_conversations").length, 1)
+    await f.press("tab", "Settings")
+    assert.match(f.words(), /Europe\/London/)
+    await f.press("tab", "Inbox")
+    assert.match(f.words(), /Sam Lee/)
+    assert.deepEqual(f.dispatched, [])
+  } finally { f.dispose() }
+})
+
+test("standalone approval retries failed discovery without asking for an ID or requiring a sender", async () => {
+  const f = await standaloneApproval()
+  let url = f.url.replace("app.makesmores.com", "example.net")
+  f.responses.smore_list_linkedin_connections = () => ({ connections: [], connect_url: url })
+  await f.mount()
+  try {
+    for (const bad of [f.url + "&workspace_id=" + f.workspaceId, f.url.replace("linkedin", "reddit"),
+      f.url.replace(f.workspaceId, "bad"), f.url + "#extra", f.url.replace("/app/settings", "/elsewhere"), ""]) {
+      assert.equal(f.saved().workspace, "")
+      assert.doesNotMatch(f.words(), /workspace ID/i)
+      url = bad
+      await f.press("choose")
+    }
+    assert.equal(f.saved().workspace, "")
+    assert.ok(f.calls.every(r => r.json.params.name === "smore_list_linkedin_connections"))
+    url = f.url
+    await f.press("choose")
+    assert.equal(f.saved().workspace, f.workspaceId)
+    assert.equal(f.sent("smore_list_linkedin_conversations").length, 0)
+    assert.match(f.words(), /Connect LinkedIn/)
+  } finally { f.dispose() }
+})
+
 async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>, limited = false,
     queueSessions: (f: Desktop) => string[] = f => [f.session]) {
   return mountedWindow(async f => {
@@ -537,7 +615,7 @@ test("a sender requiring verification cannot stage outreach and the workspace co
 
 test("limited sign-in reads a stored thread and disables writes, drafting and discovery", () => windowTest(async f => {
   f.route(false)
-  assert.ok(f.words().includes("Limited access"))
+  assert.ok(f.words().includes("Read-only session"))
   assert.ok(f.words().includes("View only"))
   for (const name of ["smore_lookup_linkedin_post_comments", "smore_draft_linkedin_message"]) {
     assert.equal((await f.turn(name, { idempotency_key: "draft-003" })).error, "missing_scope")
