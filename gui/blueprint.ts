@@ -49,7 +49,7 @@ const teammate: Teammate = {
       title: "Signal hunt",
       line: "Find new leads and show what makes each one worth contacting",
       choices: ["wd-0900", "twice", "hourly"],
-      prompt: "Use my playbook and S’more to find LinkedIn leads across all result pages. Skip people already in outreach. Cite each signal with its source URL and observation date. Draft an invitation note and a message for after acceptance. For profile matches alone, use icp_match and a simple factual opener. Stage leads in Outreach for my approval. Never enroll anyone, activate a sequence or send a message.",
+      prompt: "Use the smore-linkedin-leads skill. Ask which senders to analyze, recommending all workspace senders. Exclude everyone already in outreach. Cite each signal with its source URL and observation date. Stage profiles with empty messages until the sender has written 100 invitations and 100 after-accept messages. Only draft with permission. Never enroll anyone, activate a sequence or send a message.",
     },
     {
       id: "inbox-check",

@@ -1,9 +1,9 @@
 {
   "name": "smore-linkedin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "license": "MIT",
-  "description": "Review Ollie’s LinkedIn leads, approve outreach and reply from S’more Camp.",
+  "description": "Find LinkedIn prospects, review outreach and reply in OpenCode Desktop.",
   "repository": "https://github.com/teslashibe/smore-linkedin",
   "exports": { "./gui-experimental": "./gui/plugin.toml" },
   "files": ["gui", "install.sh"],

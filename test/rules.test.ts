@@ -107,6 +107,7 @@ test("the package, panel and Ollie agree on the LinkedIn identity and face", () 
   assert.equal(pkg.exports["./gui-experimental"], "./gui/plugin.toml")
   assert.equal(panel.entry, "init.ts")
   assert.equal(id, "smore-linkedin")
+  assert.equal(panel.name, "S’more LinkedIn")
   assert.equal(blueprint.id, id)
   assert.equal(blueprint.name, panel.name)
   assert.equal(blueprint.role, "LinkedIn outreach")
@@ -164,6 +165,7 @@ test("the signed-out plugin registers its panel, both shortcuts and a disposable
     }) },
     Sessions: { Routed: () => null, RoutedChanged: { Connect() {} } },
     Layout: { PanelState: () => "closed" },
+    App: { PluginDataDir: () => "/private/plugin-data/smore-linkedin" },
     Server: { IsLocal: () => true },
     Secrets: { Available: () => true, GetAsync: async () => null },
   }
@@ -252,7 +254,9 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
       .replace("{first_name}", "Sam").replace("{company}", "Oak"), over_limit: false, missing: [], revision: text ? 0 : 4 }),
     smore_draft_linkedin_message: () => draft,
     smore_get_draft: () => ({ ...draft, state: "ready", options: [{ body: "Hi Sam!" }] }),
-    smore_list_linkedin_campaign_recipients: () => ({ items: [] }),
+    smore_list_linkedin_campaign_recipients: args => ({ items: args.account_campaign_id === campaign.id ?
+      Array.from({ length: 100 }, (_, i) => ({ member_urn: `old-${i}`, invitation_note: "Personal note",
+        first_message: "Second message", invitation_sent_at: "2025-04-01T00:00:00Z", message_sent_at: "2025-04-02T00:00:00Z" })) : [] }),
     smore_apply_linkedin_automation: () => {
       dispatched.push(queue())
       return { defaults_revision: 8, results: [{ account_id: connection_id, sender_urn, result: "activated", revision: 9 }] }
@@ -283,6 +287,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
       Get: () => memory.get(key) ?? initial, Set: (value: unknown) => memory.set(key, value),
     }) },
     System: { RandomId: () => `generated-${++serial}`, OpenExternal: (url: string) => links.push(url) },
+    Dialog: {},
     Contracts: {
       Use: (name: string) => ({ Get: () => name === "camp.teammates" ? team : channel, Generation: () => generation,
         Changed: { Connect(fn: () => void) {
@@ -300,6 +305,8 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     Server: { IsLocal: () => true },
     Process: { ...python },
     Workspace: { StatAsync: async () => ({ exists: false }), WriteFileAsync() { throw new Error("Unexpected foreground save") } },
+    App: { PluginDataDir: () => "/private/plugin-data/smore-linkedin", ListDataDirAsync: async () => [],
+      ReadDataFileAsync: async () => null, WriteDataFileAsync: async () => ({ ok: false }) },
     Secrets: {
       Available: () => true,
       GetAsync: async (key: string) => key === "smore.oauth.smore-linkedin" ?
@@ -378,11 +385,11 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     sent: (name: string) => calls.filter(c => c.json.params.name === name).map(c => c.json.params.arguments) }
 }
 
-async function standaloneApproval() {
-  const f = desktop("/local", true)
+async function standaloneApproval(limited = true) {
+  const f = desktop("/local", limited)
   const contracts = f.ctx.GetService("Contracts")
   const services = f.ctx.GetService("Secrets")
-  let saved = JSON.stringify({ resource: f.resource, workspace: "", scopes: blueprint.scopes.slice(0, 3),
+  let saved = JSON.stringify({ resource: f.resource, workspace: "", scopes: limited ? blueprint.scopes.slice(0, 3) : blueprint.scopes,
     client: "native", access: f.access, refresh: f.refresh })
   Object.assign(contracts, { Use: () => ({ Get: () => null, Changed: { Connect: () => ({ Disconnect() {} }) } }) })
   Object.assign(services, {
@@ -394,6 +401,92 @@ async function standaloneApproval() {
   const setup = await loadPanel()
   return { ...f, url, saved: () => JSON.parse(saved), async mount() { setup(f.ctx); f.route(false); await flush() } }
 }
+
+test("standalone list import checks identities, authorship and approvals and binds the chosen campaign", async () => {
+  const f = await standaloneApproval(false)
+  const files = new Map<string, string>()
+  const app = f.ctx.GetService("App")
+  const session = JSON.parse(f.session)[2]
+  const path = `drafts-${session}.json`
+  const lead = { ...f.lead, observed_at: "2025-02-01T00:00:00Z", signal_type: "linkedin_post" }
+  const data = { name: "Design prospects", workspace: f.workspaceId, session, member: f.sender.member_urn,
+    connection: f.sender.connection_id, campaign: "", confirmed: true, leads: [lead, lead] }
+  const campaign = { id: "one", name: "Design teams", status: "active" }
+  f.responses.smore_list_workspace_campaigns = () => ({ items: [campaign] })
+  Object.assign(app, {
+    async ListDataDirAsync() { return [...files.keys()].map(name => ({ name })) },
+    async ReadDataFileAsync(name: string) { return files.get(name) ?? null },
+    async WriteDataFileAsync(name: string, value: string) { files.set(name, value); return { ok: true } },
+    async DeleteDataFileAsync(name: string) { return files.delete(name) },
+  })
+  await f.mount()
+  try {
+    await f.press("tab", "Lead lists")
+    for (const change of [{ session: "other" }, { workspace: "other" }, { member: "other" }, { connection: "other" },
+        { confirmed: false }, { state: "approved" }, { leads: [{ ...lead, key: "approved" }] }]) {
+      files.set(path, JSON.stringify({ ...data, ...change }))
+      await f.press("import")
+      assert.ok(files.has(path))
+      assert.equal(files.has("smore-linkedin-queue.json"), false)
+    }
+    files.set(path, JSON.stringify(data))
+    await f.press("import")
+    assert.ok(!files.has(path), f.words())
+    const queue = (): Queue => JSON.parse(files.get("smore-linkedin-queue.json")!).sessions[f.session]
+    assert.equal(queue().cards.length, 1)
+    const card = queue().cards[0]
+    assert.equal(card.state, "new")
+    assert.equal(card.invitation_note, lead.invitation_note)
+    assert.equal(card.list?.name, data.name)
+    assert.ok(f.tree(864).some(w => w.key === `campaign:${card.list!.id}`))
+    assert.ok(!f.tree().some(w => w.key === `campaign:${card.list!.id}`))
+    await f.press("tab-Needs review")
+    await f.press(`showList:${card.list!.id}`)
+    await f.press("showList")
+    await f.press(`showList:${card.list!.id}`)
+    Object.assign(f.ctx.GetService("Dialog"), { PromptAsync: async () => "New campaign" })
+    await f.press(`campaignName:${card.list!.id}`)
+    assert.equal(queue().cards[0].pendingCampaign, "New campaign")
+    assert.match(f.words(), /Waiting for/)
+    await f.press(`campaign:${card.list!.id}`, campaign.id)
+    assert.equal(queue().cards[0].campaign?.id, campaign.id)
+    await f.press(`list:${card.list!.id}`)
+    assert.ok(f.tree(864).some(w => w.key === `edit:${card.row_id}`))
+    await f.press(`showLead:${card.row_id}`)
+    assert.ok(f.words().includes(lead.invitation_note))
+    await f.press("showLead")
+    const search = f.control("search").editor!
+    search.SetText("someone else")
+    assert.match(f.words(), /No matching prospects/)
+    assert.ok(!f.tree().some(w => w.key === "batch"))
+    search.SetText("")
+    await f.press("batch")
+    assert.match(f.words(), /Workspace campaign: Design teams/)
+    await f.press("cancel")
+    assert.deepEqual(f.sent("smore_append_linkedin_campaign"), [])
+    assert.deepEqual(queue().enrollments, [])
+  } finally { f.dispose() }
+})
+
+test("the lead skill requires a sender choice and calculates pooled results by invitation", () => {
+  const skill = join(checkout, "gui/skills/smore-linkedin-leads")
+  const script = `
+import sys
+sys.path.insert(0,sys.argv[1])
+from leads import summarize, instant
+def row(sender,member,replied):
+    return dict(sender=sender,member=member,invited="2025-01-01T00:00:00Z",replied="2025-01-02T00:00:00Z" if replied else None)
+rows=[row("a","one",True),row("a","one",True),row("b","one",False),row("b","two",False)]
+now=instant("2025-01-10T00:00:00Z")
+assert summarize(rows,["a","b"],now)["pooled"]["reply_percent"] == 33.33
+assert summarize(rows,["a"],now)["pooled"]["reply_percent"] == 100
+assert summarize(rows,["b"],now)["pooled"]["reply_percent"] == 0
+`
+  execFileSync("python3", ["-I", "-B", "-c", script, skill])
+  const missing = spawnSync("python3", ["-I", "-B", join(skill, "leads.py"), "--workspace", "test", "analyze"], { encoding: "utf8" })
+  assert.equal(missing.status, 2)
+  assert.match(missing.stderr, /--all-senders/)
+})
 
 test("standalone approval opens the verified workspace without asking for an ID", async () => {
   const f = await standaloneApproval()
@@ -462,6 +555,7 @@ async function windowTest(run: (f: ReturnType<typeof desktop>) => Promise<void>,
     const list = await f.turn()
     assert.equal(list.ok, true)
     const allowed = limited ? ["smore_list_linkedin_connections", "smore_get_linkedin_activity_policy", "smore_list_linkedin_people",
+      "smore_list_linkedin_account_campaigns", "smore_list_linkedin_campaign_recipients", "smore_list_workspace_campaigns",
       "smore_list_linkedin_conversations", "smore_get_linkedin_conversation", "smore_list_linkedin_templates",
       "smore_preview_linkedin_template", "smore_get_linkedin_automation_defaults"] : [...chatTools]
     assert.deepEqual(list.value.map((t: { name: string }) => t.name).sort(), allowed.sort())
@@ -656,8 +750,9 @@ test("signed-in background staging binds evidence and saves approvals in the mem
   assert.deepEqual(f.sent("smore_list_linkedin_people").map(a => a.cursor), [undefined, "another-page", undefined, "another-page"])
   assert.equal(f.badges.at(-1), 2)
   await f.press("tab", "Outreach")
-  assert.ok(f.words().includes(card.signal_summary))
   const id = f.queue().cards[0].row_id
+  await f.press(`showLead:${id}`)
+  assert.ok(f.words().includes(card.signal_summary))
   await f.press("source")
   assert.deepEqual(f.links, [card.source_url])
   await f.press(`edit:${id}`)
@@ -665,12 +760,14 @@ test("signed-in background staging binds evidence and saves approvals in the mem
   assert.equal(note.Text(), card.invitation_note)
   note.SetText("Sam, how are the two design roles going?")
   await f.press("save")
+  await f.press("showLead")
   await f.press("batch")
   for (const expected of ["Review & enroll", f.sender.display_name, "1 recipient", "65 invitations per week", f.policy.time_zone,
     "Sam, how are the two design roles going?", card.first_message]) assert.ok(f.words().includes(expected))
   f.route(false)
   await flush()
   assert.equal(f.dispatched.length, 0)
+  await f.press(`showLead:${id}`)
   await f.press(`enroll:${id}`)
   await f.press("confirm")
   assert.equal(f.dispatched[0].cards[0].state, "checking")
@@ -883,6 +980,20 @@ test("checking a personal suggestion stops when learning is disabled or the brid
   assert.equal((await f.turn()).ok, true)
   assert.equal((await f.turn("ollie_check_draft", receipt)).ok, false)
   assert.deepEqual(f.sent("smore_get_draft"), [])
+}))
+
+test("Camp keeps research available below the writing minimum without generating or staging copy", () => windowTest(async f => {
+  const write = "smore_draft_linkedin_message"
+  f.responses.smore_list_linkedin_campaign_recipients = () => ({ items: [] })
+  assert.equal((await f.turn(write, { type: "invite", idempotency_key: "early", source_text: "Test" })).error, "account_forbidden")
+  assert.deepEqual(f.sent(write), [])
+  assert.equal((await stageSam(f)).error, "account_forbidden")
+  const { signal_type, observed_at } = (await f.turn("smore_lookup_linkedin_post_comments")).value
+  const lead = { ...f.lead, signal_type, observed_at, invitation_note: "", first_message: "" }
+  assert.equal((await f.turn("ollie_stage_leads", { connection_id: f.sender.connection_id, leads: [lead] })).value.staged, 1)
+  assert.equal(f.queue().cards[0].invitation_note, "")
+  assert.equal(f.queue().cards[0].first_message, "")
+  assert.deepEqual(f.sent("smore_append_linkedin_campaign"), [])
 }))
 
 test("a stale preferences file cannot enable learning in memory", () => windowTest(async f => {
@@ -1427,7 +1538,7 @@ test("a disconnected Camp peer cannot reopen an uncertain reply in writable fore
     }
     assert.equal(f.sent(tool).length, 1)
     assert.equal(editor, undefined)
-    assert.match(f.words(), /Reconnect Ollie|Checking delivery/)
+    assert.match(f.words(), /Reconnect your Camp teammate|Checking delivery/)
   }
   assert.equal(local.size, 0)
   assert.equal((await f.turn()).ok, true)
@@ -1462,6 +1573,8 @@ async function replaceConnection(f: Desktop, id: string, reopen: boolean) {
   await observeSender(f, "disconnected")
   f.sender.connection_id = id
   f.policy.connection_id = id
+  const campaign = f.responses.smore_list_linkedin_account_campaigns({}) as { items: object[] }
+  f.responses.smore_list_linkedin_account_campaigns = () => ({ items: [{ ...campaign.items[0], connection_id: id, sender_urn: f.sender.member_urn }] })
   f.responses.smore_list_linkedin_connections = () => ({ connections: [f.sender] })
   if (reopen) await reopenPeer(f)
   else {
@@ -2938,6 +3051,8 @@ test("Check status can reconcile enrollment while the hourly inbox is loading", 
   await f.press("confirm")
   const { row_id, invitation_note, first_message, profile_url } = f.queue().cards[0]
   const read = "smore_list_linkedin_campaign_recipients"
+  const eligibilityReads = f.sent(read).length
+  assert.equal(eligibilityReads, 1)
   const list = "smore_list_linkedin_conversations"
   const previous = f.responses[list]
   let release!: () => void
@@ -2945,12 +3060,12 @@ test("Check status can reconcile enrollment while the hourly inbox is loading", 
   const check = hourly()
   await flush()
   try {
-    assert.equal(f.sent(read).length, 1)
+    assert.equal(f.sent(read).length - eligibilityReads, 1)
     assert.equal(f.queue().cards[0].state, "checking")
     f.responses[read] = () => ({ items: [{ row_id, invitation_note, first_message, person: { linkedin_url: profile_url },
       batch_enrollment_id: "enrollment", batch_id: "batch", state: "invite_sent" }] })
     await f.press("check")
-    assert.equal(f.sent(read).length, 2)
+    assert.equal(f.sent(read).length - eligibilityReads, 2)
     assert.equal(f.queue().cards[0].state, "enrolled")
   } finally { release(); await check }
   assert.equal(f.sent("smore_append_linkedin_campaign").length, 1)
@@ -2999,6 +3114,8 @@ test("overlapping refreshes share a pending enrollment check and release it afte
   await f.press("tab", "Outreach")
   const tool = "smore_list_linkedin_campaign_recipients"
   assert.equal((await stageSam(f)).value.staged, 1)
+  const eligibilityReads = f.sent(tool).length
+  assert.equal(eligibilityReads, 1)
   await f.press("batch")
   await f.press("confirm")
   assert.equal(f.queue().cards[0].state, "checking")
@@ -3008,11 +3125,11 @@ test("overlapping refreshes share a pending enrollment check and release it afte
   try {
     await f.press("tick")
     await f.press("tick")
-    assert.equal(f.sent(tool).length, 1)
+    assert.equal(f.sent(tool).length - eligibilityReads, 1)
   } finally { release(); await flush() }
   assert.equal(f.queue().cards[0].state, "checking")
   await f.press("tick")
-  assert.equal(f.sent(tool).length, 2)
+  assert.equal(f.sent(tool).length - eligibilityReads, 2)
   assert.equal(f.sent("smore_append_linkedin_campaign").length, 1)
 }))
 
@@ -4724,7 +4841,7 @@ for (const timing of ["before", "during", "after", "lost acknowledgement"]) for 
         let serial = 0
         Object.assign(f.ctx.GetService("System"), { RandomId: () => `${f === a ? "a" : "b"}-${++serial}` })
         const active = () => f.ctx.GetService("Sessions").Routed()?.directory === directory
-        Object.assign(f.ctx.GetService("Workspace"), {
+        mockPrivate(f.ctx, {
           async StatAsync(name: string) { return { exists: active() && files.has(name), isDir: false } },
           async ReadFileAsync(name: string) { return { text: active() && files.get(name) } },
           async WriteFileAsync(name: string, value: string) {
@@ -4856,7 +4973,7 @@ for (const outcome of ["lock", "lost lock", "accepted", "blocked", "unknown", "c
       const contracts = f.ctx.GetService("Contracts")
       const use = contracts.Use
       Object.assign(contracts, { Use: (name: string) => ({ ...use(name), Get: () => undefined }) })
-      Object.assign(f.ctx.GetService("Workspace"), {
+      mockPrivate(f.ctx, {
         async StatAsync(name: string) { return { exists: files().has(name), isDir: false } },
         async ReadFileAsync(name: string) { return { text: files().get(name) } },
         async WriteFileAsync(name: string, value: string) {
@@ -5001,7 +5118,7 @@ for (const action of ["opt-out", "learning", "sender", "threshold", "unchanged"]
       const use = contracts.Use
       Object.assign(contracts, { Use: (name: string) => ({ ...use(name), Get: () => undefined }) })
       Object.assign(ctx, { GetService: (name: "Dialog") => name === "Dialog" ? { PromptAsync: async () => "14" } : get(name) })
-      Object.assign(get("Workspace"), {
+      mockPrivate(ctx, {
         async StatAsync(name: string) { return { exists: files.has(name), isDir: false } },
         async ReadFileAsync(name: string) {
           const text = files.get(name)
@@ -5058,6 +5175,27 @@ for (const action of ["opt-out", "learning", "sender", "threshold", "unchanged"]
   })
 }
 
+function mockPrivate(ctx: WindowContext, io: {
+  StatAsync(path: string): Promise<{ exists: boolean }>
+  ReadFileAsync(path: string): Promise<{ text: unknown }>
+  WriteFileAsync(path: string, text: string): Promise<{ ok: boolean }>
+}) {
+  const files = ["settings", "icp", "queue"].map(k => `smore-linkedin-${k}.json`)
+  Object.assign(ctx.GetService("App"), {
+    async ListDataDirAsync() {
+      const list = []
+      for (const name of files) if ((await io.StatAsync(".opencode/" + name)).exists) list.push({ name })
+      return list
+    },
+    async ReadDataFileAsync(name: string) {
+      return files.includes(name) ? (await io.ReadFileAsync(".opencode/" + name)).text : null
+    },
+    async WriteDataFileAsync(name: string, text: string) {
+      return files.includes(name) ? io.WriteFileAsync(".opencode/" + name, text) : { ok: true }
+    },
+  })
+}
+
 test("the installer can be repeated and removes only its own LinkedIn link", () => {
   const home = mkdtempSync(join(tmpdir(), "smore-install-"))
   try {
@@ -5067,9 +5205,17 @@ test("the installer can be repeated and removes only its own LinkedIn link", () 
     install()
     install()
     assert.equal(read(join(dest, "init.ts")), read(join(checkout, "gui/init.ts")))
+    const skill = join(home, "skills/smore-linkedin-leads")
+    assert.match(read(join(skill, "SKILL.md")), /smore_draft_batch/)
+    assert.ok(existsSync(join(skill, "leads.py")))
     assert.throws(() => install("--uninstall", "other"))
     install("--uninstall")
     assert.equal(existsSync(dest), false)
+    assert.equal(existsSync(skill), false)
+    mkdirSync(skill)
+    assert.throws(() => install())
+    assert.equal(existsSync(dest), false)
+    rmSync(skill, { recursive: true })
     symlinkSync(home, dest)
     assert.throws(() => install("--uninstall"))
     assert.throws(() => install())
@@ -5511,7 +5657,7 @@ for (const [status, state, detail] of [
     assert.match(saved.detail, detail)
     assert.equal(saved.conflictRevision, status === "unavailable" ? 0 : undefined)
     assert.equal(saved.restage, status === "off" ? true : undefined)
-    await f.press("filter", "All")
+    await f.press("tab-All")
     assert.ok(f.words().includes(saved.detail))
     if (status !== "off") assert.equal((await stage()).error, "revision_conflict")
     await reopenPeer(f)
@@ -5606,7 +5752,7 @@ for (const [history, state, revision, allowed] of [
     save(late ? { ...blank(), activations: [card] } : saved)
     await replaceConnection(f, card.sender, true)
     await f.press("tab", "Outreach")
-    await f.press("filter", "All")
+    await f.press("tab-All")
     if (!late && history !== "different member") assert.ok(f.words().includes(prior.detail))
     assert.deepEqual(f.sent(apply), [prior.request])
     const button = `sequence:${revision}`
@@ -5970,7 +6116,7 @@ for (const outcome of ["checking", "applied", "saved paused", "different member"
     for (let i = 0; i < 2; i++) {
       if (i) await reopenPeer(f)
       await f.press("tab", "Outreach")
-      await f.press("filter", "All")
+      await f.press("tab-All")
       assert.doesNotMatch(f.words(), /Private/)
       if (f.tree().some(w => w.key === "sequence:8" && !w.disabled)) {
         await f.press("sequence:8")

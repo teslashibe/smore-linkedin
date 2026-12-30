@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { Ledger, merge } from "../gui/core/ledger.ts"
+import { Folder, Ledger, merge } from "../gui/core/ledger.ts"
 import { Guard, locked, skip, reconcile } from "../gui/core/guard.ts"
 import { Tick } from "../gui/core/tick.ts"
 import { Voice, learn, examples, suggest } from "../gui/core/voice.ts"
@@ -44,6 +44,28 @@ test("the ledger deduplicates canonical ids without replacing a review, decision
   assert.deepEqual(merge([], [injected]), [{ ...source("external"), state: "pending", body: "" }])
   const cleared = { ...pending(), edited: true, body: "" }
   assert.equal(merge([cleared], [source("one", 200)])[0], cleared)
+})
+
+test("private migration verifies every session before deleting a shared legacy file and preserves divergent copies", async () => {
+  const sessions = { a: ["a"], b: ["b"] }
+  let legacy = JSON.stringify({ version: 1, sessions })
+  let copy = ""
+  const stat = (exists: boolean) => ({ exists, isDir: false, size: 0, modified: 0 })
+  const source = { async StatAsync() { return stat(!!legacy) }, async ReadFileAsync() { return { text: legacy } },
+    async DeleteFileAsync() { legacy = ""; return { ok: true } } }
+  const disk = { async StatAsync() { return stat(!!copy) }, async ReadFileAsync() { return { text: copy } },
+    async WriteFileAsync(_: string, value: string | Uint8Array) { copy = String(value); return { ok: true } } }
+  const migrate = (id: string) => Folder<{ queue: string[] }>(disk, "smore-linkedin", id, () => true, Array.isArray).migrate(source, ["queue"])
+  await migrate("a")
+  assert.ok(legacy)
+  assert.deepEqual(JSON.parse(copy).sessions, { a: ["a"] })
+  await migrate("b")
+  assert.equal(legacy, "")
+  assert.deepEqual(JSON.parse(copy).sessions, sessions)
+  legacy = JSON.stringify({ version: 1, sessions: { a: ["older"] } })
+  await migrate("a")
+  assert.ok(legacy)
+  assert.deepEqual(JSON.parse(copy).sessions, sessions)
 })
 
 test("workspace storage serializes writes, preserves other sessions and refuses stale or damaged data", async () => {

@@ -1,10 +1,11 @@
-import type { EnrollmentRow, RowResult, Sender, SequenceReview, SequenceResult } from "../adapter"
+import type { CampaignChoice, EnrollmentRow, RowResult, Sender, SequenceReview, SequenceResult } from "../adapter"
 import type { ReplyArgs } from "../inbox"
 import type { Receipt, Settings } from "./types"
 
 export type Input = Record<string, unknown>
 export type ICP = { connection_id: string; icp: string; signals: string[]; sequence_preferences: string; threshold?: number }
-export type Card = EnrollmentRow & { connection_id: string; state: RowResult["state"] | "new"; detail: string; key?: string; restage?: true }
+export type Card = EnrollmentRow & { connection_id: string; state: RowResult["state"] | "new"; detail: string; key?: string; restage?: true
+  list?: { id: string; name: string; member: string }; campaign?: CampaignChoice; pendingCampaign?: string }
 type Enrollment = { key: string; sender_urn: string; request: Input; ids: string[] }
 export type Activation = {
   revision: number; sender: string; review: SequenceReview; state: "new" | SequenceResult["state"]
@@ -33,6 +34,7 @@ export function validICP(value: unknown): value is ICP {
 }
 
 function exactRow(c: Card, request: Input, row: Input) {
+  if (c.pendingCampaign || c.campaign?.id !== request.workspace_campaign_id) return false
   if (request.connection_id !== c.connection_id || c.first_message !== row.first_message || row.row_id !== c.row_id) return false
   if (text(request.existing_batch_id)) {
     return request.skip_active === true && text(request.name) && request.account_campaign_id === undefined &&
@@ -78,6 +80,9 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
   for (const c of q.cards) {
     const saved = linked.get(c?.row_id)
     if (!cited(c) || !text(c.row_id) || ids.has(c.row_id) || !text(c.connection_id) || typeof c.detail !== "string" ||
+        (c.list !== undefined && (!text(c.list?.id) || !text(c.list.name) || !text(c.list.member))) ||
+        (c.campaign !== undefined && (!text(c.campaign?.id) || !text(c.campaign.name))) ||
+        (c.pendingCampaign !== undefined && (!text(c.pendingCampaign) || !!c.campaign || c.pendingCampaign.length > 200)) ||
         !["new", "enrolled", "skipped", "blocked", "checking"].includes(c.state) || c.key !== saved?.key ||
         (c.restage !== undefined && (c.restage !== true || c.state !== "blocked")) ||
         (saved && !exactRow(c, saved.request, saved.row)) ||
@@ -135,7 +140,8 @@ export function activationFor(a: Activation, sender: Sender) {
 }
 
 export function needsAccountCheck(a: Activation, sender: Sender) {
-  return a.state === "blocked" && a.restage && a.detail === "This account has no sequence. Ask Ollie to prepare a new sequence review." &&
+  return a.state === "blocked" && a.restage && (a.detail === "This account has no sequence. Prepare a new sequence review." ||
+    a.detail === "This account has no sequence. Ask Ollie to prepare a new sequence review.") &&
     (a.offConnection ?? a.sender) !== sender.connection_id
 }
 

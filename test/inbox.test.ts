@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Contract } from "../gui/core/types.ts"
+import { InboxCache } from "../gui/core/inboxCache.ts"
 import {
   classifyRefusal, conversationKey, conversationName, conversationPreview, dispatchReply, filterConversations,
   inboxCounts, inboxFilters, listConversations, markConversation, messageLabel, pollReply, readThread, refreshInbox,
@@ -77,6 +78,48 @@ test("the selected sender's entire inbox follows opaque cursors, preserving orde
   assert.notEqual(conversationKey(accepted), conversationKey(second))
   assert.notEqual(conversationKey(row), conversationKey({ ...row, sender_urn: "another" }))
   assert.equal(inboxCounts(result)["Needs reply"], count)
+})
+
+test("private cache separates workspaces and members, expires incremental reads and tolerates damaged data", async () => {
+  let stored = ""
+  let busy = false
+  const app = { async ReadDataFileAsync() { return stored || null },
+    async WriteDataFileAsync(_: string, value: string | Uint8Array) { stored = String(value); return { ok: true } } }
+  const lock = { Get: () => busy, Set(value: boolean) { busy = value } } as StoreValue<boolean>
+  const cache = (scope = "one", member = sender.member_urn) => InboxCache(app, lock, scope, sender.connection_id, member)
+  const first = cache()
+  await first.list([row], false, () => true)
+  const thread = await readThread(fixture([{ items: [message(3)] }]).api, row)
+  await first.store(row, thread, false, () => true)
+  const restored = cache()
+  assert.deepEqual((await restored.load())?.value, [row])
+  assert.deepEqual(restored.thread(row)?.value.messages, thread.messages)
+  assert.equal(restored.thread({ ...row, recipient_urn: "different" }), undefined)
+  assert.equal(await cache("two").load(), undefined)
+  assert.equal(await cache("one", "other").load(), undefined)
+  assert.equal(restored.incremental(Date.now() - 3600000), false)
+  assert.equal(restored.incremental(Date.now()), true)
+  stored = "broken"
+  assert.equal(await cache().load(), undefined)
+})
+
+test("incremental inbox and thread reuse five matching anchors and discard conflicting cached pages", async () => {
+  const rows = Array.from({ length: 8 }, (_, i) => ({ ...row, urn: `${urn}:${i}`, latest_at: when(9 - i) }))
+  const prior = { items: rows, reused: false }
+  const first = { items: rows.slice(0, 5), next_cursor: "older" }
+  const f = fixture([first])
+  assert.deepEqual(await listConversations(f.api, sender.member_urn, undefined, prior), rows)
+  assert.equal(prior.reused, true)
+  for (const change of [{ sender_urn: "other" }, { pending: [{ state: "send_unknown", kind: "reply", body, queued_at: when(4) }] }]) {
+    const unsafe = { items: [...first.items, { ...rows[5], ...change }], reused: false }
+    const next = fixture([first, { items: [] }])
+    assert.deepEqual(await listConversations(next.api, sender.member_urn, undefined, unsafe), first.items)
+    assert.equal(unsafe.reused, false)
+  }
+  const history = { items: [8, 7, 6, 5, 4, 3, 2, 1].map(i => message(i)), reused: false }
+  const thread = fixture([{ items: history.items.slice(0, 5), next_cursor: "older" }])
+  assert.deepEqual((await readThread(thread.api, row, undefined, history)).messages, [...history.items].reverse())
+  assert.ok(history.reused)
 })
 
 test("overlapping inbox pages preserve uncertain delivery and refuse conflicting identities or anchors", async () => {

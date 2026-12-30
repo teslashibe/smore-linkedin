@@ -84,7 +84,13 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     if (!sender || !cards.length || cards.some(c => c.state !== "new" || c.connection_id !== sender.connection_id)) throw updated()
     const { active, beforeSend, enabled, eligible, start } = approval(sender)
     const id = sender.connection_id
-    const review = await reviewEnrollment(api, id, cards, { learning: enabled })
+    const first = cards[0]
+    if (cards.some(c => c.pendingCampaign)) throw new Error("Choose an active workspace campaign in Lead lists before enrolling.")
+    if (cards.some(c => c.list?.id !== first.list?.id || (c.list && c.list.member !== sender.member_urn) ||
+        c.campaign?.id !== first.campaign?.id || c.campaign?.name !== first.campaign?.name)) {
+      throw new Error("Choose one lead list and campaign before reviewing.")
+    }
+    const review = await reviewEnrollment(api, id, cards, { learning: enabled, workspaceCampaign: first.campaign })
     active(review.sender)
     if (!review.rows.length) {
       await store.update(q => {
@@ -99,6 +105,9 @@ export function Approvals(api: Contract, panel: Panel, store: ReturnType<typeof 
     }
     const exact = [
       `From ${review.sender.display_name} · ${review.sender.member_urn}`,
+      ...(first.list ? [`List: ${first.list.name}`] : []),
+      ...(review.workspaceCampaign ? [`Workspace campaign: ${review.workspaceCampaign.name} · ${review.workspaceCampaign.id}`] :
+        ["Account campaign only"]),
       `${review.rows.length} ${review.rows.length === 1 ? "recipient" : "recipients"} · ${review.campaign.name}\n${policySummary(review.policy)}`,
       `Track until ${review.track_until}. Personal message delay: ${review.campaign.follow_up_delay_seconds} seconds after acceptance.`,
       ...review.rows.map(c => [

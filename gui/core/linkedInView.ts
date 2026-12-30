@@ -6,8 +6,9 @@ import { noPersonalMessage, policySummary, sequenceSummary, type Act, type Actio
 import type { Activation, Card } from "./queue"
 import type { Palette } from "./tokens"
 import { FieldGuide } from "./fieldGuide"
+import { listGroups, listKey } from "./outbox"
 
-const tabs: Tab[] = ["Inbox", "Outreach", "Settings"]
+const tabs: Tab[] = ["Inbox", "Lead lists", "Outreach", "Settings"]
 const filters: Filter[] = ["New", "Enrolled", "Skipped", "All"]
 const leadStatus = { new: "New", enrolled: "Enrolled", skipped: "Skipped", checking: "Checking enrollment", blocked: "Blocked" }
 const sequenceStatus = { new: "Needs approval", checking: "Checking activation", applied: "Active", blocked: "Blocked" }
@@ -31,6 +32,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
     mark: "smore_mark_linkedin_conversation", reply: "smore_submit_linkedin_message", dictate: "smore_submit_linkedin_message",
   }
   const locked = (action: Action) => {
+    if ((state.cachedInbox || state.cachedThread) && ["mark", "reply", "dictate"].includes(action)) return true
     const required = tools[action]
     if (state.waitingForOllie && (required || ["refresh", "learning", "threshold", "cadence", "microphone"].includes(action))) return true
     if (action === "learning" && !state.settings.learningEnabled && state.sender?.confirmed_linkedin_sends_count === undefined) return true
@@ -57,7 +59,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
 
   function choices(action: "tab" | "filter", label: string, items: readonly string[], value: string,
                    counts: Record<string, number> = {}) {
-    return guide.tabs(action, label, items.map(id => ({ id, label: id, count: counts[id] })), value,
+    return guide.tabs(action, label, items.map(id => ({ id, label: id === "Outreach" ? "Outbox" : id, count: counts[id] })), value,
       locked(action), id => { if (!locked(action)) act(action, id) }, true)
   }
 
@@ -100,7 +102,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
       button("signIn", "Open Camp account", { primary: true }),
     ])
     return card("sign-in", [
-      title("Sign in to S’more"), note("Review the leads Ollie finds and answer your LinkedIn messages here."),
+      title("Sign in to S’more"), note("Find prospects, review outreach and answer LinkedIn messages here."),
       state.authMessage ? notice(state.authMessage) : null,
       row(button("signIn", "Full sign-in", { primary: true }), button("limited", "Read-only sign-in")),
       caption("Choose Full sign-in to send replies and approve outreach. Read-only lets you browse your inbox and activity."),
@@ -115,7 +117,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
       align: "center", gap: space.xs, radius: t.radius.xs, hover: t.highlight, ...control(action, c.row_id),
     }, [
       ui.icon("arrow-up-right", { size: t.size.s, color: t.secondary }),
-      ui.text(action === "source" ? `Source: ${url}` : label, {
+      ui.text(action === "source" ? "View source" : label, {
         ...type.body, weight: "medium", color: t.secondary, shrink: true, minW: 0, wrap: true, dir: "ltr",
       }),
     ])
@@ -126,13 +128,13 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
     const match = c.signal_type === "icp_match"
     const signal = match ? c.signal_type : c.signal_type.replaceAll("_", " ").replace(/^linkedin /, "LinkedIn ")
     return ui.col({ w: "full", gap: space.s }, [
-      row(title(c.name), ui.badge({ text: leadStatus[c.state],
+      row(guide.avatar(c.name), ui.text(c.name, { ...type.name, color: t.text, wrap: true }), ui.badge({ text: leadStatus[c.state],
         variant: c.state === "checking" ? "warning" : c.state === "blocked" ? "danger" : c.state === "enrolled" ? "success" : "subtle" })),
-      work ? note(work) : null, link(c, "profile"),
+      work ? note(work) : null, row(link(c, "profile"), link(c, "source")),
       ui.col({ gap: space.xs, pad: space.s, fill: t.surface, radius: t.radius.s }, [
         row(ui.badge({ text: signal, help: match ? "Matches your target profile" : c.signal_type, variant: match ? "neutral" : "accent" }),
           caption(`Observed ${date(c.observed_at)}`)),
-        body(c.signal_summary), link(c, "source"),
+        body(c.signal_summary),
       ]),
     ])
   }
@@ -140,14 +142,19 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
   function lead(c: Card) {
     const id = c.row_id
     const problem = c.state === "new" ? validateLead(c, state.policy?.invitation_note_limit) : undefined
-    return card(`lead:${id}`, [
+    return ui.col({ key: `lead:${id}`, w: "full", gap: space.m }, [
       prospect(c),
-      title("Invite note"), c.invitation_note ? body(c.invitation_note) : note("No note yet"),
-      title("After-accept message"), c.first_message ? body(c.first_message) : note(noPersonalMessage),
-      c.detail ? note(c.detail) : null, problem ? notice(problem) : null,
+      c.list || c.campaign ? caption([c.list?.name, c.campaign?.name].filter(Boolean).join(" · ")) : null,
+      c.pendingCampaign ? notice(`Choose “${c.pendingCampaign}” in Lead lists before enrollment.`) : null,
+      ui.col({ w: "full", gap: space.s, fill: t.active, radius: t.radius.m, pad: space.m }, [
+        row(title("Invite note"), caption(`${c.invitation_note.length} / ${Math.min(300, state.policy?.invitation_note_limit ?? 300)}`)),
+        c.invitation_note ? body(c.invitation_note) : note("No note yet"),
+      ]),
+      ui.col({ gap: space.xs, w: "full" }, [title("After-accept message"), c.first_message ? body(c.first_message) : note(noPersonalMessage)]),
+      c.detail ? note(c.detail.replaceAll("Ask Ollie", `Ask ${blueprint.name}`)) : null, problem ? notice(problem) : null,
       c.state === "checking" ? button("check", "Check status") : null,
       c.state === "new" ? row(button("edit", "Edit", { id, icon: "edit" }), button("skip", "Skip", { id }),
-        button("enroll", "Review & enroll", { id, primary: true, disabled: !!problem || !state.sender?.can_send })) : null,
+        button("enroll", "Review & enroll", { id, primary: true, disabled: !!problem || !!c.pendingCampaign || !state.sender?.can_send })) : null,
     ])
   }
 
@@ -182,7 +189,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
     return card(`sequence:${a.sender}:${a.revision}`, [
       row(title("Outreach sequence"), ui.badge({ text: sequenceStatus[a.state], variant: a.state === "new" ? "accent" : "subtle" })),
       caption(`${a.review.sender.display_name} · Revision ${a.revision}`), body(sequenceSummary(a)),
-      a.detail ? note(a.detail) : null,
+      a.detail ? note(a.detail.replaceAll("Ask Ollie", `Ask ${blueprint.name}`)) : null,
       a.state === "checking" ? button("check", "Check status") : null,
       a.state === "new" ? button("sequence", "Approve sequence", {
         id: String(a.revision), primary: true, disabled: checking || !state.sender?.can_send,
@@ -190,26 +197,144 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
     ])
   }
 
-  function outreach(fresh: number) {
-    if (state.editing) return edit(state.editing)
-    const visible = state.cards.filter(c => state.filter === "All" || leadStatus[c.state] === state.filter)
-    const batch = fresh > 0 && (state.filter === "New" || state.filter === "All")
-    const checking = state.filter !== "All" && state.cards.some(c => c.state === "checking")
-    const sequences = state.activations.filter(a => a.state === "new" || a.state === "checking" || state.filter === "All")
+  const divider = () => ui.col({ h: 1, w: "full", fill: t.border }, [])
+  const query = () => (state.leadSearch ?? state.search).Text().trim().toLowerCase()
+  const contains = (c: Card) => [c.name, c.company, c.headline, c.list?.name, c.pendingCampaign, c.campaign?.name]
+    .some(value => value?.toLowerCase().includes(query()))
+
+  function browse(action: "filter" | "listFilter", labels: readonly string[], counts: Record<string, number>, current: string,
+                  rows: (UiNode | null)[], detail: UiNode | null, selected: boolean) {
+    const lists = action === "listFilter"
+    const back = lists ? "showList" : "showLead"
+    const inline = width >= 800
+    const views = ui.row({ scrollX: true, minW: 0, grow: inline ? 1 : undefined, w: inline ? undefined : "full" }, [
+      guide.countedTabs(action, lists ? "Show lead lists" : "Lead status", labels, counts, current, locked(action),
+        id => { if (!locked(action)) act(action, id) }, width < 550 || inline && width < 880),
+    ])
+    const search = guide.search(state.leadSearch ?? state.search, lists ? "Search lists or prospects" : "Search people or companies", !inline)
+    const narrowDetail = !split && selected
+    return ui.col({ w: "full", grow: 1, minH: 0, gap: space.l }, [
+      narrowDetail ? row(button(back, lists ? "Lead lists" : "Outbox", { icon: "arrow-left" })) :
+        inline ? ui.row({ w: "full", gap: space.m, align: "center" }, [views, search]) : ui.col({ w: "full", gap: space.xs }, [search, views]),
+      ui.row({ w: "full", grow: 1, minH: 0, gap: space.l }, [
+        narrowDetail ? null : ui.col({ key: `${action}:${current}:${state.listId ?? ""}`, w: split ? t.panel.listWidth : "full",
+          h: "full", minH: 0, scrollY: true, gap: space.xs, pad: space.s, ...guide.frame }, [
+          ...rows, !split && lists && !selected ? detail : null,
+        ]),
+        split || narrowDetail ? ui.col({ key: state.selectedLead ?? state.selectedList ?? current, grow: 1, minW: 0,
+          h: "full", minH: 0, scrollY: true, pad: space.l, ...guide.frame }, [detail ?? note("Select a prospect to review their invitation.")]) : null,
+      ]),
+    ])
+  }
+
+  function summary(action: "showLead" | "showList", id: string, name: string, subtitle: string, status: string, active: boolean) {
+    return ui.row({ key: `${action}:${id}`, role: "button", label: `Open ${name}`, focusable: true, w: "full",
+      pad: space.m, gap: space.m, radius: t.radius.m, fill: active ? t.active : t.raised, hover: t.highlight, ...control(action, id) }, [
+      action === "showLead" ? guide.avatar(name, true) : ui.icon("folder", { size: 20, color: t.secondary }),
+      ui.col({ grow: 1, minW: 0, gap: space.xs }, [
+        title(name), subtitle ? ui.text(subtitle, { ...type.body, color: t.secondary, wrap: true, maxLines: 2 }) : null,
+        caption(status),
+      ]),
+    ])
+  }
+
+  function leadLists() {
+    const groups = listGroups(state.cards).filter(group => group.name.toLowerCase().includes(query()) || group.rows.some(contains))
+    const filter = state.listFilter ?? "All"
+    const review = groups.filter(g => g.rows.some(c => c.state === "new"))
+    const enrolled = groups.filter(g => g.rows.some(c => c.state === "enrolled"))
+    const visible = filter === "Needs review" ? review : filter === "Enrolled" ? enrolled : groups
+    const selected = visible.find(g => g.id === state.selectedList) ?? (split ? visible[0] : undefined)
+    const { account, defaults, policy } = state
+    const delay = (s: number) => s % 86400 === 0 && s ? `${s / 86400} d` : s % 3600 === 0 && s ? `${s / 3600} h` : `${s} s`
+    const settings = ui.col({ w: "full", gap: space.s, pad: space.s }, [
+      title("S’more defaults"),
+      account ? row(note(account.name), ui.badge({ text: account.status, variant: account.status === "active" ? "subtle" : "warning" })) :
+        caption("Account status unavailable"),
+      policy ? note(policySummary(policy)) : caption("Activity policy unavailable"),
+      account ? note(`Personal message delay: ${delay(account.follow_up_delay_seconds)}`) : null,
+      defaults ? note(`Sequence: ${defaults.steps.map(s => s.replaceAll("_", " ")).join(", ") || "No steps"}\nAfter acceptance: ${delay(defaults.after_accept_delay_seconds)} · Follow-up: ${delay(defaults.follow_up_delay_seconds)}`) :
+        caption("Sequence defaults unavailable"),
+      caption("30 days of tracking · Existing sender exceptions apply"),
+      row(button("settings", "Edit in S’more Settings", { icon: "arrow-up-right" })),
+    ])
+    const lists = [
+      ...visible.map(({ id, name, rows }) => {
+        const fresh = rows.filter(c => c.state === "new")
+        const first = fresh[0] ?? rows[0]
+        return summary("showList", id, first.list?.name ?? name, first.pendingCampaign ?? first.campaign?.name ?? "Account campaign only",
+          `${rows.length} ${rows.length === 1 ? "person" : "people"} · ${fresh.length} to review`, selected?.id === id)
+      }),
+      !visible.length ? ui.col({ pad: space.m, gap: space.xs }, [
+        title(state.cards.length ? "No matching lists" : "No lead lists yet"),
+        note(state.cards.length ? "Try another name or look under All." : `Ask ${blueprint.name} to find active prospects who match your best campaigns.`),
+      ]) : null,
+      state.dataDirectory ? ui.col({ pad: space.s }, [button("import", "Import drafts")]) : null,
+    ]
+    function details({ id, rows, name }: ReturnType<typeof listGroups>[number]) {
+        const pending = rows.filter(c => c.state === "new")
+        const campaign = pending[0]?.campaign
+        const requested = pending[0]?.pendingCampaign
+        const disabled = !!state.readOnly || !pending.length
+        const ready = pending.filter(c => !validateLead(c, policy?.invitation_note_limit)).length
+        return ui.col({ key: id, gap: space.m, w: "full" }, [
+          ui.text(pending[0]?.list?.name ?? name, { ...type.name, color: t.text, wrap: true }),
+          caption(`${ready} ready · ${pending.length - ready} need writing · ${rows.filter(c => c.state === "enrolled").length} enrolled`),
+          divider(),
+          ...rows.slice(0, 4).map(c => ui.row({ key: c.row_id, w: "full", align: "center", gap: space.s }, [
+            guide.avatar(c.name, true), ui.col({ grow: 1, minW: 0 }, [title(c.name), caption(c.company || c.headline)]), caption(leadStatus[c.state]),
+          ])),
+          rows.length > 4 ? caption(`+ ${rows.length - 4} more`) : null,
+          divider(), pending.length ? title("Campaign for new invitations") : null,
+          pending.length && state.campaigns ? ui.select({
+            key: `campaign:${id}`, w: "full", label: `Campaign for ${name}`, value: requested ? undefined : campaign?.id ?? "default",
+            placeholder: requested ?? "Choose a campaign",
+            options: [{ value: "default", label: "Account campaign only" }, ...state.campaigns.map(c => ({ value: c.id, label: c.name }))],
+            disabled: disabled || locked("campaign"),
+            onChange: e => { if (e.value && !disabled && !locked("campaign")) act("campaign", JSON.stringify([id, e.value])) },
+          }) : pending.length ? caption(campaign?.name ?? "Workspace campaigns unavailable") : null,
+          requested ? notice(`Waiting for “${requested}”. Ask a workspace admin to create it in S’more, then refresh and select it here.`) : null,
+          campaign && state.campaigns && !state.campaigns.some(c => c.id === campaign.id && c.name === campaign.name) ?
+            notice("The campaign changed. Choose it again before enrolling.") : null,
+          row(button("list", "Open in Outbox", { id, primary: true }), disabled ? null : button("campaignName", "Set campaign name", { id }),
+            disabled ? null : button("renameList", "Rename list", { id })),
+          divider(),
+        ])
+    }
+    return browse("listFilter", ["All", "Needs review", "Enrolled"],
+      { All: groups.length, "Needs review": review.length, Enrolled: enrolled.length }, filter, lists,
+      ui.col({ w: "full", gap: space.m }, [selected ? details(selected) : null, settings,
+        state.dataDirectory ? body(`Draft folder: ${state.dataDirectory}`) : null]), !!selected)
+  }
+
+  function outreach() {
+    if (state.editing) return ui.col({ w: "full", grow: 1, minH: 0, scrollY: true }, [edit(state.editing)])
+    const cards = state.cards.filter(c => !state.listId || listKey(c) === state.listId)
+    const matches = cards.filter(contains)
+    const visible = matches.filter(c => state.filter === "All" || leadStatus[c.state] === state.filter)
+    const selected = visible.find(c => c.row_id === state.selectedLead) ?? (split ? visible[0] : undefined)
+    const pending = cards.filter(c => c.state === "new")
+    const fresh = pending.length
+    const batch = !query() && fresh > 0 && listGroups(pending).length === 1 && (state.filter === "New" || state.filter === "All")
+    const checking = cards.some(c => c.state === "checking") && selected?.state !== "checking"
+    const sequences = state.listId ? [] : state.activations.filter(a => a.state === "new" || a.state === "checking" || state.filter === "All")
     const activating = sequences.some(a => a.state === "checking")
-    return ui.col({ w: "full", gap: space.m }, [
-      choices("filter", "Lead status", filters, state.filter),
-      row(button("tick", "Tick now", { icon: "refresh" }),
-        batch ? button("batch", `Review & enroll all new (${fresh})`, { primary: true, disabled: !state.sender?.can_send }) : null),
-      checking ? row(note("Checking enrollment. See All for details."), button("check", "Check status")) : null,
+    const counts = Object.fromEntries(filters.map(id => [id, id === "All" ? matches.length : matches.filter(c => leadStatus[c.state] === id).length]))
+    return browse("filter", filters, counts, state.filter, [
+      state.listId ? row(title(cards[0]?.list?.name ?? "Unfiled leads"), button("list", "Show all lists")) : null,
+      batch ? row(button("batch", `Review & enroll all new (${fresh})`, { disabled: !state.sender?.can_send || pending.some(c => !!c.pendingCampaign) })) : null,
+      checking ? row(note(state.filter === "All" ? "Checking enrollment" : "Checking enrollment. See All for details."), button("check", "Check status")) : null,
       ...sequences.map(a => activation(a, activating)),
-      !visible.length ? card("empty", [
-        title(state.filter === "All" ? "No leads yet" : `No ${state.filter.toLowerCase()} leads`),
-        state.filter === "New" || state.filter === "All" ? note("Ask Ollie to run Signal hunt. Leads will appear here for review.") :
+      ...visible.map(c => summary("showLead", c.row_id, c.name, [c.headline, c.company].filter(Boolean).join(" · "),
+        c.state === "new" ? c.pendingCampaign ? "Needs campaign" : validateLead(c, state.policy?.invitation_note_limit) ?
+          "Needs writing" : "Ready for review" : leadStatus[c.state], selected?.row_id === c.row_id)),
+      !visible.length ? ui.col({ key: "empty", pad: space.m, gap: space.xs }, [
+        title(query() ? "No matching prospects" : state.filter === "All" ? "No leads yet" : `No ${state.filter.toLowerCase()} leads`),
+        state.filter === "New" || state.filter === "All" ? note(`Ask ${blueprint.name} to find active prospects who fit your audience.`) :
           note("Choose All to see leads in other stages."),
       ]) : null,
-      ...visible.map(lead),
-    ])
+      ui.col({ w: "full", pad: space.m }, [caption("Write your first 100 invitations and 100 after-accept messages yourself. After that, you can request batch drafts.")]),
+    ], selected ? lead(selected) : null, !!selected)
   }
 
   function conversation(c: Conversation) {
@@ -362,7 +487,9 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
   }
 
   function refreshButton() {
-    return ui.button({ key: "refresh", label: "Refresh", help: "Refresh inbox", icon: "refresh", variant: "ghost", ...control("refresh") })
+    const action = state.tab === "Lead lists" ? "refreshLists" : state.tab === "Outreach" ? "tick" : "refresh"
+    return ui.button({ key: action, label: "Refresh", help: `Refresh ${state.tab === "Outreach" ? "Outbox" : state.tab}`,
+      icon: "refresh", variant: "ghost", ...control(action) })
   }
 
   function senderSelect(full: boolean) {
@@ -451,29 +578,34 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
     const live = state.phase === "ready"
     const fresh = live ? state.cards.filter(c => c.state === "new").length : 0
     const home = live && state.tab === "Inbox" && !!state.sender
+    const paired = live && !!state.sender && state.tab !== "Settings"
+    const label = state.tab === "Outreach" ? "Outbox" : state.tab
+    const subtitle = home ? "Replies to your invites" : state.tab === "Lead lists" ? "Prospects by campaign" : "Invitations to review"
     const detail = home && state.selected && !split
     const page = !live ? gate() : state.tab === "Settings" ? settings() : !state.sender ? senderPicker() :
-      state.tab === "Outreach" ? outreach(fresh) : inbox()
+      state.tab === "Outreach" ? outreach() : state.tab === "Lead lists" ? leadLists() : inbox()
     const key = !live ? state.phase : state.editing?.row_id ?? `${state.tab}:${state.sender?.connection_id}:${state.filter}`
     return ui.col({ key: "panel", grow: 1, minH: 0, w: "full", fill: t.surface, gap: space.m, pad: space.l }, [
-      live ? choices("tab", "LinkedIn views", tabs, state.tab, {
+      live ? ui.row({ scrollX: true, w: "full" }, [choices("tab", "LinkedIn views", tabs, state.tab, {
         Outreach: fresh, Inbox: inboxCounts(state.conversations)["Needs reply"],
-      }) : null,
-      home ? detail ? null : ui.row({ w: "full", gap: space.s, align: "center", wrap: true }, [
+      })]) : null,
+      paired ? detail ? null : ui.row({ w: "full", gap: space.s, align: "center", wrap: true }, [
         ui.col({ grow: 1, minW: 112, gap: space.xs }, [
-          heading("Inbox"), !short ? note("Replies to your invites") : null,
+          heading(label), !short ? note(subtitle) : null,
         ]),
         ui.row({ gap: space.xs, align: "center" }, [
           ui.col({ ...guide.frame, radius: t.radius.m, px: space.xs, minH: 36, justify: "center" }, [senderSelect(false)]),
           refreshButton(),
         ]),
-      ]) : row(heading(live ? state.tab : blueprint.name), state.busy ? caption("Working…") : null),
-      live && state.sender && (!home || state.limited || !state.sender.can_send) ?
+      ]) : row(heading(live ? state.tab === "Outreach" ? "Outbox" : state.tab : blueprint.name), state.busy ? caption("Working…") : null),
+      home && (state.cachedInbox || state.cachedThread) ? caption(state.busy ? "Showing saved messages · Checking for updates" :
+        "Saved messages · Refresh before replying") : home && state.partialInbox ? caption("Older conversations from cache · Refresh to check all") : null,
+      live && state.sender && (!paired || state.limited || !state.sender.can_send) ?
         row(caption(`Sender: ${state.sender.display_name}${state.sender.can_send ? "" : " · View only"}`),
           state.limited ? ui.badge({ text: state.readOnly ? "Read-only session" : "Limited access", variant: "warning" }) : null) : null,
-      live && state.waitingForOllie ? notice("Reconnect Ollie in Camp Team to check saved approvals and resume sending.") : null,
+      live && state.waitingForOllie ? notice("Reconnect your Camp teammate to check saved approvals and resume sending.") : null,
       state.message ? ui.col({ gap: space.xs }, [notice(state.message), button("reload", "Reload")]) : null,
-      home ? page : ui.col({ key, scrollY: true, grow: 1, minH: 0, w: "full" }, [page]),
+      paired ? page : ui.col({ key, scrollY: true, grow: 1, minH: 0, w: "full" }, [page]),
     ])
   }
   return { panel, sidebar }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   applySequence, citedSignal, confirmedCount, dedupe, draftMessage, rank, reconcileEnrollment,
-  reconcileSequence, reviewEnrollment, reviewSequence, submitEnrollment, validateLead,
+  reconcileSequence, reviewEnrollment, reviewSequence, submitEnrollment, validateLead, writingMinimum,
 } from "../gui/adapter.ts"
 import type { EnrollmentRow, RowResult, Sequence, Step } from "../gui/adapter.ts"
 import type { Contract } from "../gui/core/types.ts"
@@ -184,6 +184,42 @@ function fixture() {
   }
   return { api, tools, calls, writes, order, sender, policy, campaign, defaults, account, append, saved, settled, persist, settle }
 }
+
+test("workspace campaign identity is bound at review, dispatch and receipt", async () => {
+  const workspaceCampaign = { id: "team-a", name: "Design teams" }
+  for (const mode of ["unchanged", "renamed", "missing receipt"]) {
+    const f = fixture()
+    const live = { ...workspaceCampaign, status: "active" }
+    f.tools.smore_list_workspace_campaigns = () => ({ items: [live] })
+    f.tools.smore_append_linkedin_campaign = args => ({ ...f.append(args), workspace_campaign: mode === "missing receipt" ? null : live })
+    const review = await reviewEnrollment(f.api, connection_id, leads(1), { workspaceCampaign })
+    const send = () => submitEnrollment(f.api, review, "review", f.persist, f.settle)
+    if (mode === "renamed") {
+      live.name = "Different name"
+      await assert.rejects(send, /workspace campaign changed/)
+      assert.equal(f.writes.length, 0)
+    } else {
+      assert.equal((await send())[0].state, mode === "unchanged" ? "enrolled" : "checking")
+      assert.equal(f.writes[0].args.workspace_campaign_id, workspaceCampaign.id)
+      assert.equal(f.saved.get("review:1")?.workspace_campaign_id, workspaceCampaign.id)
+    }
+  }
+})
+
+test("writing requires 100 of each delivery for the selected account even when learning is off", async () => {
+  const f = fixture()
+  const items = Array.from({ length: 100 }, (_, i) => ({ member_urn: `user-${i}`, invitation_note: "Note",
+    invitation_sent_at: "2025-02-01T10:30:00Z", first_message: "Message", message_sent_at: "2025-02-02T10:30:00Z" }))
+  f.tools.smore_list_linkedin_campaign_recipients = args => {
+    assert.equal(args.account_campaign_id, campaignId)
+    return { items }
+  }
+  assert.ok(await writingMinimum(f.api, f.sender))
+  items[99].message_sent_at = ""
+  assert.equal(await writingMinimum(f.api, f.sender), false)
+  items[99] = items[0]
+  assert.equal(await writingMinimum(f.api, f.sender), false)
+})
 
 test("a cited lead has a real profile shape, a dated source and editable exact hooks", () => {
   const row = lead("sam")

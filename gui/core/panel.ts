@@ -1,13 +1,14 @@
 import type { Card, Activation, Reply } from "./queue"
-import type { Policy, Sender } from "../adapter"
+import type { CampaignChoice, Policy, Sender } from "../adapter"
 import type { Conversation, InboxFilter, Thread } from "../inbox"
 import type { Settings, Phase } from "./types"
 
 export type SenderChoice = Sender & { can_send: boolean; status: string; confirmed_linkedin_sends_count?: number }
-export type Tab = "Outreach" | "Inbox" | "Settings"
+export type Tab = "Outreach" | "Inbox" | "Settings" | "Lead lists"
 export type Filter = "New" | "Enrolled" | "Skipped" | "All"
 export type Action = "open" | "signIn" | "limited" | "paste" | "reopen" | "cancel" | "choose" | "reload" |
-  "tab" | "filter" | "inboxFilter" | "tick" | "source" | "profile" | "edit" | "save" | "back" | "skip" |
+  "tab" | "filter" | "inboxFilter" | "tick" | "source" | "profile" | "edit" | "save" | "back" | "skip" | "import" |
+  "list" | "showList" | "showLead" | "listFilter" | "renameList" | "campaign" | "campaignName" | "refreshLists" |
   "enroll" | "batch" | "sequence" | "thread" | "refresh" | "reply" | "dictate" | "mark" | "check" |
   "settings" | "connect" | "sender" | "workspace" | "signOut" | "learning" | "threshold" | "cadence" | "microphone"
 export type Act = (action: Action, id?: string) => void
@@ -18,6 +19,18 @@ export interface Panel {
   waiting: boolean
   campWorkspace?: string | null
   waitingForOllie: boolean
+  cachedInbox?: boolean
+  cachedThread?: boolean
+  partialInbox?: boolean
+  dataDirectory?: string
+  listId?: string
+  selectedList?: string
+  selectedLead?: string
+  listFilter?: string
+  leadSearch?: Editor
+  campaigns?: CampaignChoice[]
+  account?: { status: string; name: string; follow_up_delay_seconds: number }
+  defaults?: { steps: string[]; after_accept_delay_seconds: number; follow_up_delay_seconds: number }
   removalFailed: boolean
   limited: boolean
   readOnly?: boolean

@@ -4,7 +4,9 @@ import type { BeforeSend, Blueprint, Contract as API, Dispatch, Teammate } from 
 import { Grant, loopback, origin, type CampAccount } from "./grant"
 import { Transport } from "./transport"
 import { Contract, linkedInWorkspace, Refusal } from "./contract"
-import { Folder } from "./ledger"
+import { Folder, privateDisk } from "./ledger"
+import { InboxCache } from "./inboxCache"
+import { importDrafts, listKey } from "./outbox"
 import { OllieFolder, pendingTargeting } from "./ollieFolder"
 import { Tick } from "./tick"
 import { Voice } from "./voice"
@@ -15,7 +17,7 @@ import { activationBlocked, blank, blockedReply, LocalQueues, pendingReply, Queu
 import { Approvals } from "./review"
 import { LinkedInView } from "./linkedInView"
 import type { Action, Filter, Panel, SenderChoice, Tab } from "./panel"
-import { citedSignal, rank, temporaryRefusal, validateLead, type Policy } from "../adapter"
+import { accountFor, citedSignal, rank, temporaryRefusal, validateLead, workspaceCampaigns, type Policy } from "../adapter"
 import { classifyRefusal, conversationKey, conversationName, filterConversations, inboxCounts, listConversations, markConversation, readThread,
   refreshInbox, replyMode, sameAnchor, sameMessage, searchConversations, type Conversation, type InboxFilter, type Message } from "../inbox"
 
@@ -72,8 +74,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const legacy = auth.camp ? JSON.stringify([...identity, auth.camp.profile]) : undefined
   const validate = (value: Files[keyof Files], kind: keyof Files) => validFile(value, kind, citedSignal)
   const member = location.member ? OllieFolder(ctx.GetService("Process"), directory, key, ready, validate, legacy) : undefined
-  const standalone = !member && !auth.camp ? Folder<Files>(ctx.GetService("Workspace"), blueprint.id, key, ready, validate,
-    file => ctx.GetService("Store").Memory(JSON.stringify([directory, file]), false)) : undefined
+  const app = ctx.GetService("App")
+  const standalone = !member && !auth.camp ? Folder<Files>(privateDisk(app), blueprint.id, key, ready, validate,
+    file => ctx.GetService("Store").Memory(JSON.stringify([blueprint.id, file]), false)) : undefined
+  let cache: ReturnType<typeof InboxCache> | undefined
   const local = standalone && localQueues(key, ready, () => standalone.read("queue", blank()),
     (q, verify, merge) => standalone.write("queue", q, verify, merge))
   const disk = member ?? standalone
@@ -82,8 +86,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const state: Panel = {
     phase: auth.phase, authMessage: "", waiting: false, waitingForOllie: !disk, limited: false, removalFailed: false,
     workspace, settings, senders: [], canConnect: false, tools: new Set<string>(), message: "", busy: true, recording: false,
+    dataDirectory: standalone && !auth.readOnly ? app.PluginDataDir() : undefined,
     tab: "Inbox", filter: "New", inboxFilter: "Needs reply", search: ctx.CreateEditor(), cards: [], activations: [], conversations: [],
-    note: ctx.CreateEditor(), after: ctx.CreateEditor(), reply: ctx.CreateEditor(), badge: 0,
+    note: ctx.CreateEditor(), after: ctx.CreateEditor(), reply: ctx.CreateEditor(), leadSearch: ctx.CreateEditor(), badge: 0,
   }
   let connect = ""
   let version = 0
@@ -107,7 +112,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     if (!current() || disposed) return
     const sender = state.sender
     const id = sender?.connection_id
-    state.cards = rank(queue.value.cards.filter(row => row.connection_id === id))
+    state.cards = rank(queue.value.cards.filter(row => row.connection_id === id && (!row.list || row.list.member === sender?.member_urn)))
     state.activations = sender ? queue.value.activations.filter(a => a.state === "new" ?
       sameSender(a.review.sender, sender) && !queue.locks?.sequence(sender.member_urn, a.revision) &&
       !activationBlocked(queue.value, a, temporaryRefusal) :
@@ -120,7 +125,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     refresh()
   }
   const visible = () => ready() && !disposed && layout.PanelState("main") === "visible"
-  const editable = () => visible() && queue.available && !state.review && !state.pending && !state.earlierReply && state.tab === "Inbox" &&
+  const editable = () => visible() && queue.available && !state.cachedThread && !state.cachedInbox && !state.review && !state.pending && !state.earlierReply && state.tab === "Inbox" &&
     !!state.thread && !!replyMode(state.thread) && !!state.sender?.can_send && state.tools.has("smore_submit_linkedin_message")
   const voice = Voice(ctx.GetService("Audio"), ctx.GetService("Server"), directory, editable, () => {
     state.recording = voice.recording
@@ -133,6 +138,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     voice.cancel()
   }
   function clearSelection() {
+    state.cachedThread = false
     replyAnchor = undefined
     state.thread = undefined
     state.selected = undefined
@@ -262,8 +268,15 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       target.drafts = new Map()
       clearSelection()
       state.search.SetText("")
+      state.leadSearch?.SetText("")
+      state.selectedList = state.selectedLead = state.listFilter = undefined
       state.inboxFilter = "Needs reply"
       state.conversations = []
+      state.listId = state.campaigns = state.account = state.defaults = undefined
+      state.cachedInbox = false
+      state.partialInbox = false
+      cache = standalone && chosen && !auth.readOnly ? InboxCache(app, ctx.GetService("Store").Memory("inbox-saving", false),
+        key, chosen.connection_id, chosen.member_urn) : undefined
       state.policy = undefined
     }
     state.sender = chosen
@@ -311,6 +324,32 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const latest = await readPolicy(sender)
     if (state.sender === sender && before === senderRevision) state.policy = latest
   }
+  async function listSettings() {
+    const sender = state.sender
+    if (!sender) return
+    const verify = guardSender(sender)
+    const [account, campaigns, defaults] = await Promise.allSettled([
+      accountFor(api, sender), workspaceCampaigns(api),
+      api.call<Panel["defaults"]>("smore_get_linkedin_automation_defaults", {}),
+    ])
+    verify()
+    if (sender !== state.sender) return
+    state.account = account.status === "fulfilled" ? account.value : undefined
+    state.campaigns = campaigns.status === "fulfilled" ? campaigns.value : undefined
+    const config = defaults.status === "fulfilled" ? defaults.value : undefined
+    state.defaults = Array.isArray(config?.steps) && config.steps.every(text) ? config : undefined
+  }
+  async function loadDrafts() {
+    const sender = state.sender
+    if (!standalone || auth.readOnly || !sender || !queue.available || !/^ses_[a-zA-Z0-9_-]{1,120}$/.test(location.id)) return 0
+    const check = guardSender(sender)
+    const verify = () => {
+      check()
+      if (state.sender !== sender) throw new Refusal("connection_required")
+    }
+    return importDrafts(app, api, queue, workspace, location.id, sender, verify, () => system.RandomId(),
+      state.policy?.invitation_note_limit ?? 200)
+  }
   async function persistSettings(next: Files["settings"], optOut = false, verify?: () => void) {
     if (!ready() || !disk || !queue.available) throw new Refusal("signed_out")
     const cadence = settings.tickCadence
@@ -356,10 +395,24 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const revision = senderRevision
     const active = () => ready() && sender === state.sender && before === inboxVersion && revision === senderRevision
     try {
+      const saved = await cache?.load()
+      if (!active()) return
+      if (saved && !state.conversations.length && !state.selected) {
+        state.conversations = saved.value
+        state.cachedInbox = true
+        redraw()
+      }
+      const prior = saved && cache?.incremental(saved.full) ? { items: saved.value, reused: false } : undefined
       const rows = await listConversations(api, sender.member_urn, {
         start() { if (!active()) throw new Refusal("connection_required") },
-      })
-      if (active()) displayInbox(rows)
+      }, prior)
+      if (active()) {
+        state.cachedInbox = false
+        state.partialInbox = !!prior?.reused
+        displayInbox(rows)
+        redraw()
+        await cache?.list(rows, !!prior?.reused, active)
+      }
     } catch (error) {
       if (active()) throw error
     }
@@ -401,6 +454,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     try {
       if (!ready()) return
       if (!disk) return await synchronize()
+      if (standalone && !auth.readOnly) await standalone.migrate(ctx.GetService("Workspace"), ["queue", "icp", "settings"])
       const saved = await disk.read("settings", settings)
       Object.assign(settings, Settings(blueprint, saved))
       if (standalone && !settings.learningEnabled) localOptOut.delete(key)
@@ -414,6 +468,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       queue.start(await (local ? local.load() : disk.read("queue", blank())))
       tick.schedule()
       await tick.now()
+      if (ready() && standalone && !auth.readOnly) await loadDrafts()
     } catch (e) { problem(e) }
     finally { state.busy = false; redraw() }
   }
@@ -445,12 +500,22 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   }
   async function openThread(row: Conversation) {
     const guard = inboxSender(row.sender_urn)
-    const thread = await readThread(api, row, guard)
+    const stored = cache?.thread(row)
+    if (stored) {
+      clearSelection()
+      state.selected = row
+      state.thread = stored.value
+      state.cachedThread = true
+      redraw()
+    }
+    const prior = stored && cache?.incremental(stored.full) ? { items: [...stored.value.messages].reverse(), reused: false } : undefined
+    const thread = await readThread(api, row, guard, prior)
     guard.start()
     clearSelection()
     state.selected = row
     state.thread = thread
     replyAnchor = { name: conversationName(row), message: thread.messages.at(-1) }
+    await cache?.store(row, thread, !!prior?.reused, ready)
   }
   function inboxSender(member: string) {
     const sender = state.sender
@@ -477,6 +542,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       return auth.camp ? auth.choose(auth.camp.workspaceId, api.tools) : auth.discover(linkedInWorkspace, api.tools)
     }
     if (!ready()) return
+    if ((state.cachedThread || state.cachedInbox) && ["mark", "reply", "dictate"].includes(action)) throw new Refusal("conversation_changed")
     if (action === "signOut") return auth.signOut()
     if (action === "workspace") {
       if (auth.camp) return auth.openAccount()
@@ -485,8 +551,19 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       if (auth.phase === "signed_out") await auth.start()
       return
     }
-    if (action === "tab" && id && state.tab !== id) { clearSelection(); state.tab = id as Tab; return }
-    if (action === "filter" && id) { state.filter = id as Filter; return }
+    if (action === "tab" && id && state.tab !== id) {
+      clearSelection()
+      state.tab = id as Tab
+      state.selectedLead = state.selectedList = state.listFilter = undefined
+      state.leadSearch?.SetText("")
+      state.listId = undefined
+      if (id === "Lead lists") await listSettings()
+      return
+    }
+    if (action === "filter" && id) { state.selectedLead = undefined; state.filter = id as Filter; return }
+    if (action === "listFilter" && id) { state.selectedList = undefined; state.listFilter = id; return }
+    if (action === "showList") { state.selectedList = id; return }
+    if (action === "showLead") { state.selectedLead = id; return }
     if (action === "inboxFilter" && id && state.inboxFilter !== id) { clearSelection(); state.inboxFilter = id as InboxFilter; return }
     if (action === "back") return clearSelection()
     if (action === "settings") return system.OpenExternal(`${base}/app/settings?platform=linkedin&workspace_id=${encodeURIComponent(workspace)}`)
@@ -500,11 +577,67 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
     if (action === "thread" && (queue.available || !disk)) {
       const row = state.conversations.find(row => conversationKey(row) === id)
-      if (row && (!state.selected || !state.thread || !sameAnchor(row, state.selected))) await openThread(row)
+      if (row && (state.cachedThread || !state.selected || !state.thread || !sameAnchor(row, state.selected))) await openThread(row)
       return
     }
     if (action === "tick") return disk ? tick.now() : synchronize()
     if (!queue.available) throw new Refusal("invalid_response")
+    if (action === "refreshLists") return Promise.all([listSettings(), policy()]).then(() => {})
+    if (action === "list") {
+      if (id && !state.cards.some(c => listKey(c) === id)) throw new Refusal("activity_conflict")
+      state.listId = id
+      state.selectedLead = state.selectedList = undefined
+      state.leadSearch?.SetText("")
+      state.tab = "Outreach"
+      state.filter = "All"
+      return
+    }
+    if ((action === "campaign" || action === "renameList" || action === "campaignName") && state.sender && !auth.readOnly) {
+      const sender = state.sender
+      const verify = guardSender(sender)
+      const [key, campaignId] = action === "campaign" ? JSON.parse(id!) as string[] : [id]
+      const rows = state.cards.filter(c => listKey(c) === key && c.state === "new")
+      if (!rows.length) throw new Refusal("activity_conflict")
+      const name = action === "renameList" ? (await dialog.PromptAsync({ title: "Lead list name", initial: rows[0].list?.name ?? "" }))?.trim() : undefined
+      if (action === "renameList" && !name) return
+      if (name && (name.length > 160 || /[\p{Cc}]/u.test(name))) throw new Error("Choose a list name up to 160 characters.")
+      const requested = action === "campaignName" ? (await dialog.PromptAsync({ title: "Workspace campaign name",
+        initial: rows[0].pendingCampaign ?? rows[0].campaign?.name ?? rows[0].list?.name ?? "" }))?.trim() : undefined
+      if (action === "campaignName" && !requested) return
+      if (requested && (requested.length > 200 || /[\p{Cc}]/u.test(requested))) throw new Error("Choose a campaign name up to 200 characters.")
+      verify()
+      const choices = requested || campaignId && campaignId !== "default" ? await workspaceCampaigns(api) : []
+      const matches = choices.filter(c => requested ? c.name === requested : c.id === campaignId)
+      if (matches.length > 1) throw new Error("Choose a specific campaign from the list. Several have the same name.")
+      const campaign = matches[0]
+      if (requested) state.campaigns = choices
+      if (campaignId && campaignId !== "default" && (!campaign || !state.campaigns?.some(c => c.id === campaign.id && c.name === campaign.name))) {
+        throw new Error("The campaign changed. Refresh Lead lists.")
+      }
+      const list = name && { id: rows[0].list?.id ?? system.RandomId(), name, member: sender.member_urn }
+      await queue.update(q => {
+        for (const row of rows) {
+          const saved = q.cards.find(c => c.row_id === row.row_id)
+          if (!saved || JSON.stringify(saved) !== JSON.stringify(row)) throw new Refusal("activity_conflict")
+          if (list) saved.list = list
+          else {
+            saved.campaign = campaign
+            saved.pendingCampaign = campaign ? undefined : requested
+          }
+        }
+      }, verify)
+      return
+    }
+    if (action === "import" && standalone && !auth.readOnly && state.sender) {
+      const added = await loadDrafts()
+      if (added) {
+        state.selectedList = state.listFilter = undefined
+        state.leadSearch?.SetText("")
+      }
+      state.filter = "New"
+      state.message = added ? `${added} new prospects ready for review.` : "No new drafts to import for this session."
+      return
+    }
     if (action === "check") {
       const sender = await verifySender()
       if (!ready() || !queue.available) return
@@ -546,7 +679,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
         else if (action === "sequence") {
           const a = state.activations.find(a => a.state === "new" && String(a.revision) === id)
           if (a) await approvals.activate(a)
-        } else if (action === "batch") await approvals.enroll(state.cards.filter(c => c.state === "new"))
+        } else if (action === "batch") await approvals.enroll(state.cards.filter(c => c.state === "new" && (!state.listId || listKey(c) === state.listId)))
         else if (card) await approvals.enroll([card])
       } finally { writing = false }
       return
@@ -582,6 +715,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       guard.start()
       inboxVersion++
       state.conversations = result.conversations
+      state.cachedInbox = state.cachedThread = state.partialInbox = false
+      await cache?.list(result.conversations, false, ready)
+      guard.start()
       state.message = result.notice
       const selected = state.selected
       if (selected) {
@@ -596,6 +732,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
         replyAnchor = { name, message: anchor }
         state.thread = thread
         state.selected = next
+        await cache?.store(next, thread, false, ready)
       }
       return
     }
@@ -613,6 +750,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
         if (!ready()) return
         committedSender(accounts, verify)
         await refreshSender()
+        if (state.tab === "Lead lists") await listSettings()
       } finally { writing = false }
       return
     }
@@ -656,6 +794,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   state.reply.KeyPressed.Connect(key => {
     if (key === "Escape") voice.cancel()
     else if (editable()) void act("dictate")
+  })
+  state.leadSearch?.Changed.Connect(() => {
+    state.selectedLead = state.selectedList = undefined
+    if (!disposed && current()) refresh()
   })
   for (const editor of [state.note, state.after, state.reply, state.search]) editor.Changed.Connect(() => { if (!disposed && current()) refresh() })
   let wide = false

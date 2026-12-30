@@ -178,7 +178,17 @@ async function* pages<T>(api: Contract, name: string, args: Record<string, strin
   } while (cursor)
 }
 
-export async function listConversations(api: Contract, senderUrn: string | undefined, dispatch?: Dispatch): Promise<Conversation[]> {
+function overlap<T>(page: T[], prior: readonly T[], same: (a: T, b: T) => boolean) {
+  if (page.length < 5) return -1
+  const suffix = page.slice(-5)
+  const at = prior.findIndex(item => same(item, suffix[0]))
+  return at >= 0 && at + 5 < prior.length && suffix.every((item, index) => same(item, prior[at + index])) ? at + 5 : -1
+}
+
+export type Previous<T> = { items: T[]; reused: boolean }
+
+export async function listConversations(api: Contract, senderUrn: string | undefined, dispatch?: Dispatch,
+                                        prior?: Previous<Conversation>): Promise<Conversation[]> {
   if (!nonblank(senderUrn)) throw new Error(selectSender)
   const rows = new Map<string, Conversation>()
   for await (const page of pages<Conversation>(api, "smore_list_linkedin_conversations", { sender_urn: senderUrn }, dispatch)) {
@@ -191,11 +201,19 @@ export async function listConversations(api: Contract, senderUrn: string | undef
       if (prior && !sameAnchor(prior, row)) throw new Error(refreshThread)
       if (!prior || row.pending?.some(message => message.state === "send_unknown")) rows.set(key, row)
     }
+    if (page.next_cursor && prior) {
+      const start = overlap(page.items, prior.items, (a, b) => a.latest_at === b.latest_at && sameAnchor(a, b))
+      if (start < 0) continue
+      const tail = prior.items.slice(start)
+      if (tail.some(row => row.sender_urn !== senderUrn || !row.urn || row.pending?.length || rows.has(conversationKey(row)))) continue
+      prior.reused = true
+      return [...rows.values(), ...tail]
+    }
   }
   return [...rows.values()]
 }
 
-export async function readThread(api: Contract, row: Conversation, dispatch?: Dispatch): Promise<Thread> {
+export async function readThread(api: Contract, row: Conversation, dispatch?: Dispatch, prior?: Previous<Message>): Promise<Thread> {
   if (!nonblank(row.sender_urn)) throw new Error(selectSender)
   const args = { sender_urn: row.sender_urn, conversation_urn: row.urn }
   const thread: Thread = { ...args, newest_urn: "", messages: [], inbox_complete: false, checked_at: null,
@@ -227,6 +245,16 @@ export async function readThread(api: Contract, row: Conversation, dispatch?: Di
         continue
       }
       thread.messages.push(message)
+    }
+    if (page.next_cursor && prior) {
+      const start = overlap(page.items, prior.items, sameMessage)
+      if (start < 0) continue
+      const tail = prior.items.slice(start)
+      if (tail.some(m => m.conversation_urn !== row.urn || m.recipient_urn !== row.recipient_urn ||
+          seen.has(m.urn) || m.urn === thread.invitation_context?.provider_message_urn || m.provenance === "invitation")) continue
+      prior.reused = true
+      thread.messages.push(...tail)
+      break
     }
   }
   thread.messages.reverse()
