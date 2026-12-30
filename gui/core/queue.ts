@@ -5,7 +5,7 @@ import type { Receipt, Settings } from "./types"
 export type Input = Record<string, unknown>
 export type ICP = { connection_id: string; icp: string; signals: string[]; sequence_preferences: string; threshold?: number }
 export type Card = EnrollmentRow & { connection_id: string; state: RowResult["state"] | "new"; detail: string; key?: string; restage?: true
-  list?: { id: string; name: string; member: string }; campaign?: CampaignChoice; pendingCampaign?: string }
+  list?: { id: string; name: string; member: string }; campaign?: CampaignChoice; pendingCampaign?: string; creationKey?: string }
 type Enrollment = { key: string; sender_urn: string; request: Input; ids: string[] }
 export type Activation = {
   revision: number; sender: string; review: SequenceReview; state: "new" | SequenceResult["state"]
@@ -83,6 +83,7 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
         (c.list !== undefined && (!text(c.list?.id) || !text(c.list.name) || !text(c.list.member))) ||
         (c.campaign !== undefined && (!text(c.campaign?.id) || !text(c.campaign.name))) ||
         (c.pendingCampaign !== undefined && (!text(c.pendingCampaign) || !!c.campaign || c.pendingCampaign.length > 200)) ||
+        (c.creationKey !== undefined && (!c.pendingCampaign || !text(c.creationKey) || !/^li:[a-zA-Z0-9_-]{1,120}$/.test(c.creationKey))) ||
         !["new", "enrolled", "skipped", "blocked", "checking"].includes(c.state) || c.key !== saved?.key ||
         (c.restage !== undefined && (c.restage !== true || c.state !== "blocked")) ||
         (saved && !exactRow(c, saved.request, saved.row)) ||

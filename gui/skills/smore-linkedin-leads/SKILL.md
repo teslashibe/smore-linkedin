@@ -48,7 +48,7 @@ For standalone batches, pipe the items as JSON to `batch --connection "$connecti
 
 Give the list a descriptive name. Ask which workspace campaign should receive approved invitations. Look up active names with `smore_list_workspace_campaigns` and pass the chosen ID as `--campaign "$id"` when staging. If no campaign is specified, leave the choice to the sender in **Lead lists**. Keep S’more’s sender limits, schedule, delays and sequence settings. Never resume a campaign.
 
-If the user explicitly approves creating a new, empty campaign, an authorized admin can use `smore_create_workspace_campaign` or `create-campaign --name "$name" --key "$key" --approved`. Reuse the same key on retry. Creating a campaign never approves enrollment.
+For a new workspace campaign, point the owner or admin to **Lead lists → Create campaign**. If the user explicitly approves creating an empty campaign through the API, an authorized admin can use `smore_create_workspace_campaign` or `create-campaign --name "$name" --key "$key" --approved`. Reuse the same key on retry. Creating a campaign never approves enrollment.
 
 For each person show their name, current role, company, LinkedIn profile, why they fit, activity counts and a dated source with a short exact quote. Distinguish when the person posted from when you checked. Never infer a first name from a URL.
 
@@ -56,6 +56,6 @@ For eligible senders, base the invitation on one verified detail and the sender�
 
 Use `ollie_stage_leads` when available. In standalone Desktop use `leads.py stage` with the current session, workspace and selected sender. Stage only new drafts with `name`, `headline`, `company`, `profile_url`, `signal_type`, `signal_summary`, `source_url`, `observed_at`, `invitation_note` and `first_message`. Never edit the approval ledger. Report drafts awaiting import separately from drafts visible in the Outbox.
 
-Pipe the JSON array to `python3 -B leads.py --workspace "$workspace" stage --connection "$connection" --member "$member_urn" --session "$OPENCODE_SESSION_ID" --data "$folder" --name "$list_name"`. Add `--confirmed-author` only after confirmation for eligible senders. Use the draft folder in **Lead lists**. Choose **Import drafts** in that same session if the list hasn’t loaded yet. A pending import cannot be overwritten.
+Pipe the JSON array to `python3 -B leads.py --workspace "$workspace" stage --connection "$connection" --member "$member_urn" --session "$OPENCODE_SESSION_ID" --data "$folder" --name "$list_name"`. Add `--confirmed-author` only after confirmation for eligible senders. Use **Settings → Draft folder**. Choose **Lead lists → Import drafts** in that same session if the list hasn’t loaded yet. A pending import cannot be overwritten.
 
 Finish with the sample size, exclusions, research limits and a link to each source. Point the user to **S’more LinkedIn → Outbox** to write, edit, skip or review the exact text and sender. Only the person using the panel can confirm enrollment. Leave paused campaigns alone.

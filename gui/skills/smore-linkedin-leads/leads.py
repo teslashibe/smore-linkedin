@@ -174,7 +174,7 @@ def stage(folder, workspace, connection, member, session, leads, name="New prosp
     if not isinstance(leads, list) or not 1 <= len(leads) <= 100:
         raise ValueError("Supply a JSON array of 1 to 100 drafts on stdin.")
     if folder.name != "smore-linkedin" or folder.parent.name != "plugin-data" or not folder.is_absolute():
-        raise ValueError("Use the plugin data directory shown in Outbox.")
+        raise ValueError("Use the draft folder shown in Settings.")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if folder.is_symlink() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o022:
         raise ValueError("Choose a private plugin data directory.")

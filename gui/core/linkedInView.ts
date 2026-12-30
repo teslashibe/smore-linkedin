@@ -145,7 +145,7 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
     return ui.col({ key: `lead:${id}`, w: "full", gap: space.m }, [
       prospect(c),
       c.list || c.campaign ? caption([c.list?.name, c.campaign?.name].filter(Boolean).join(" · ")) : null,
-      c.pendingCampaign ? notice(`Choose “${c.pendingCampaign}” in Lead lists before enrollment.`) : null,
+      c.pendingCampaign ? row(note("Choose or create a campaign before enrolling."), button("tab", "Lead lists", { id: "Lead lists" })) : null,
       ui.col({ w: "full", gap: space.s, fill: t.active, radius: t.radius.m, pad: space.m }, [
         row(title("Invite note"), caption(`${c.invitation_note.length} / ${Math.min(300, state.policy?.invitation_note_limit ?? 300)}`)),
         c.invitation_note ? body(c.invitation_note) : note("No note yet"),
@@ -247,22 +247,28 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
     const selected = visible.find(g => g.id === state.selectedList) ?? (split ? visible[0] : undefined)
     const { account, defaults, policy } = state
     const delay = (s: number) => s % 86400 === 0 && s ? `${s / 86400} d` : s % 3600 === 0 && s ? `${s / 3600} h` : `${s} s`
-    const settings = ui.col({ w: "full", gap: space.s, pad: space.s }, [
-      title("S’more defaults"),
-      account ? row(note(account.name), ui.badge({ text: account.status, variant: account.status === "active" ? "subtle" : "warning" })) :
-        caption("Account status unavailable"),
-      policy ? note(policySummary(policy)) : caption("Activity policy unavailable"),
-      account ? note(`Personal message delay: ${delay(account.follow_up_delay_seconds)}`) : null,
-      defaults ? note(`Sequence: ${defaults.steps.map(s => s.replaceAll("_", " ")).join(", ") || "No steps"}\nAfter acceptance: ${delay(defaults.after_accept_delay_seconds)} · Follow-up: ${delay(defaults.follow_up_delay_seconds)}`) :
-        caption("Sequence defaults unavailable"),
-      caption("30 days of tracking · Existing sender exceptions apply"),
-      row(button("settings", "Edit in S’more Settings", { icon: "arrow-up-right" })),
+    const settings = ui.col({ w: "full", gap: space.s }, [
+      account?.status === "paused" ? note("Sending is paused. You can still edit drafts.") : null,
+      state.manualRevoke ? note("To revoke the separate campaign permission, remove “S’more LinkedIn campaign creation” in S’more Settings → Connections → MCP and API.") : null,
+      ui.collapsible({ key: "defaults", title: "S’more defaults", w: "full", open: !!state.showDefaults, ghost: true,
+        arrow: "end", onToggle: () => { if (!locked("defaults")) act("defaults") } }, [
+        ui.col({ w: "full", gap: space.s, pad: space.s }, [
+          account ? note(`${account.name} · ${account.status}`) : caption("Account status unavailable"),
+          policy ? note(`Activity policy: ${policySummary(policy)}`) : caption("Activity policy unavailable"),
+          account ? note(`Personal message delay: ${delay(account.follow_up_delay_seconds)}`) : null,
+          defaults ? note(defaults.steps.length ? `Sequence: ${defaults.steps.map(s => s.replaceAll("_", " ")).join(", ")}\nAfter acceptance: ${delay(defaults.after_accept_delay_seconds)} · Follow-up: ${delay(defaults.follow_up_delay_seconds)}` : "No automatic sequence") :
+            caption("Sequence defaults unavailable"),
+          caption("30 days of tracking · Existing sender exceptions apply"),
+          row(button("settings", "Edit in S’more Settings", { icon: "arrow-up-right" })),
+        ]),
+      ]),
     ])
     const lists = [
       ...visible.map(({ id, name, rows }) => {
         const fresh = rows.filter(c => c.state === "new")
         const first = fresh[0] ?? rows[0]
-        return summary("showList", id, first.list?.name ?? name, first.pendingCampaign ?? first.campaign?.name ?? "Account campaign only",
+        const campaign = first.campaign?.name
+        return summary("showList", id, first.list?.name ?? name, campaign && campaign !== (first.list?.name ?? name) ? campaign : "",
           `${rows.length} ${rows.length === 1 ? "person" : "people"} · ${fresh.length} to review`, selected?.id === id)
       }),
       !visible.length ? ui.col({ pad: space.m, gap: space.xs }, [
@@ -278,33 +284,43 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
         const disabled = !!state.readOnly || !pending.length
         const ready = pending.filter(c => !validateLead(c, policy?.invitation_note_limit)).length
         return ui.col({ key: id, gap: space.m, w: "full" }, [
-          ui.text(pending[0]?.list?.name ?? name, { ...type.name, color: t.text, wrap: true }),
-          caption(`${ready} ready · ${pending.length - ready} need writing · ${rows.filter(c => c.state === "enrolled").length} enrolled`),
+          ui.row({ w: "full", gap: space.s, align: "center", wrap: true }, [
+            ui.text(pending[0]?.list?.name ?? name, { ...type.name, grow: 1, minW: 120, color: t.text, wrap: true }),
+            disabled ? null : button("renameList", "Rename", { id, icon: "edit" }),
+          ]),
+          caption([ready && `${ready} ${ready === 1 ? "draft" : "drafts"} to review`,
+            pending.length > ready && `${pending.length - ready} need writing`,
+            rows.some(c => c.state === "enrolled") && `${rows.filter(c => c.state === "enrolled").length} enrolled`].filter(Boolean).join(" · ") || "No new invitations"),
           divider(),
-          ...rows.slice(0, 4).map(c => ui.row({ key: c.row_id, w: "full", align: "center", gap: space.s }, [
-            guide.avatar(c.name, true), ui.col({ grow: 1, minW: 0 }, [title(c.name), caption(c.company || c.headline)]), caption(leadStatus[c.state]),
+          ...rows.slice(0, 4).map(c => ui.row({ key: `showLead:${c.row_id}`, w: "full", align: "center", gap: space.m,
+            role: "button", focusable: true, label: `Open ${c.name} in Outbox`, pad: space.s, radius: t.radius.m,
+            hover: t.highlight, ...control("showLead", c.row_id) }, [
+            guide.avatar(c.name), ui.col({ grow: 1, minW: 0, gap: space.xs }, [
+              row(title(c.name), caption(c.company || c.headline)),
+              ui.text(c.invitation_note || "Write an invitation", { ...type.body, color: t.secondary, wrap: true, maxLines: 2 }),
+            ]), c.state !== "new" ? caption(leadStatus[c.state]) : null, ui.icon("arrow-right", { size: t.size.m, color: t.secondary }),
           ])),
           rows.length > 4 ? caption(`+ ${rows.length - 4} more`) : null,
-          divider(), pending.length ? title("Campaign for new invitations") : null,
-          pending.length && state.campaigns ? ui.select({
+          divider(), pending.length ? title("Workspace campaign") : null,
+          pending.length && state.campaigns ? ui.col({ ...guide.frame, radius: t.radius.m, px: space.xs, minH: 36, justify: "center", w: "full" }, [ui.select({
             key: `campaign:${id}`, w: "full", label: `Campaign for ${name}`, value: requested ? undefined : campaign?.id ?? "default",
-            placeholder: requested ?? "Choose a campaign",
+            placeholder: "Choose an existing campaign",
             options: [{ value: "default", label: "Account campaign only" }, ...state.campaigns.map(c => ({ value: c.id, label: c.name }))],
             disabled: disabled || locked("campaign"),
             onChange: e => { if (e.value && !disabled && !locked("campaign")) act("campaign", JSON.stringify([id, e.value])) },
-          }) : pending.length ? caption(campaign?.name ?? "Workspace campaigns unavailable") : null,
-          requested ? notice(`Waiting for “${requested}”. Ask a workspace admin to create it in S’more, then refresh and select it here.`) : null,
+          })]) : pending.length ? caption(campaign?.name ?? "Workspace campaigns unavailable") : null,
+          requested ? note(`“${requested}” hasn’t been linked. Create it, choose an existing campaign or use the account alone.`) : null,
           campaign && state.campaigns && !state.campaigns.some(c => c.id === campaign.id && c.name === campaign.name) ?
             notice("The campaign changed. Choose it again before enrolling.") : null,
-          row(button("list", "Open in Outbox", { id, primary: true }), disabled ? null : button("campaignName", "Set campaign name", { id }),
-            disabled ? null : button("renameList", "Rename list", { id })),
+          row(button("list", "Open in Outbox", { id, primary: true }), disabled ? null : button("campaignName", "Create campaign", { id }),
+            disabled || !requested ? null : ui.button({ key: `accountOnly:${id}`, text: "Use account only", size: t.button.size,
+              ...control("campaign", JSON.stringify([id, "default"])) })),
           divider(),
         ])
     }
     return browse("listFilter", ["All", "Needs review", "Enrolled"],
       { All: groups.length, "Needs review": review.length, Enrolled: enrolled.length }, filter, lists,
-      ui.col({ w: "full", gap: space.m }, [selected ? details(selected) : null, settings,
-        state.dataDirectory ? body(`Draft folder: ${state.dataDirectory}`) : null]), !!selected)
+      ui.col({ w: "full", gap: space.m }, [selected ? details(selected) : null, settings]), !!selected)
   }
 
   function outreach() {
@@ -548,6 +564,8 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
         toggle("cadence", `Auto-tick: ${hourly ? "Hourly" : "Off"}`, hourly),
         note("Check outreach and inbox activity every hour while this session is open."),
         row(button("microphone", "Choose microphone", { icon: "mic" }), caption(prefs.microphone ? "Custom input" : "System default")),
+        state.dataDirectory ? title("Draft folder") : null,
+        state.dataDirectory ? body(state.dataDirectory) : null,
       ]),
       card("workspace", [
         title("S’more workspace"), body(state.workspace),
@@ -575,6 +593,14 @@ export function LinkedInView(ui: UiLibrary, t: Palette, state: Panel, act: Act, 
 
   function panel() {
     if (state.review) return confirmation(state.review)
+    const access = state.authorizingCampaign
+    if (access) return ui.col({ w: "full", grow: 1, minH: 0, scrollY: true, pad: space.l, gap: space.m, fill: t.surface }, [
+      heading("Create campaign"), title(access.name),
+      note(access.waiting ? "Approve access in your browser for this workspace. Your usual LinkedIn sign-in stays connected." : "Verifying campaign access…"),
+      row(ui.button({ key: "cancel", text: "Cancel", onPress: access.cancel }),
+        access.waiting ? ui.button({ key: "reopen", text: "Open again", onPress: access.reopen }) : null,
+        access.waiting ? ui.button({ key: "paste", text: "Paste return address", onPress: access.paste }) : null),
+    ])
     const live = state.phase === "ready"
     const fresh = live ? state.cards.filter(c => c.state === "new").length : 0
     const home = live && state.tab === "Inbox" && !!state.sender

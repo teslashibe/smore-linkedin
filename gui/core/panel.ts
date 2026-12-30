@@ -8,7 +8,7 @@ export type Tab = "Outreach" | "Inbox" | "Settings" | "Lead lists"
 export type Filter = "New" | "Enrolled" | "Skipped" | "All"
 export type Action = "open" | "signIn" | "limited" | "paste" | "reopen" | "cancel" | "choose" | "reload" |
   "tab" | "filter" | "inboxFilter" | "tick" | "source" | "profile" | "edit" | "save" | "back" | "skip" | "import" |
-  "list" | "showList" | "showLead" | "listFilter" | "renameList" | "campaign" | "campaignName" | "refreshLists" |
+  "list" | "showList" | "showLead" | "listFilter" | "defaults" | "renameList" | "campaign" | "campaignName" | "refreshLists" |
   "enroll" | "batch" | "sequence" | "thread" | "refresh" | "reply" | "dictate" | "mark" | "check" |
   "settings" | "connect" | "sender" | "workspace" | "signOut" | "learning" | "threshold" | "cadence" | "microphone"
 export type Act = (action: Action, id?: string) => void
@@ -27,8 +27,11 @@ export interface Panel {
   selectedList?: string
   selectedLead?: string
   listFilter?: string
+  showDefaults?: boolean
+  manualRevoke?: boolean
   leadSearch?: Editor
   campaigns?: CampaignChoice[]
+  authorizingCampaign?: { name: string; readonly waiting: boolean; cancel(): void; reopen(): void; paste(): void }
   account?: { status: string; name: string; follow_up_delay_seconds: number }
   defaults?: { steps: string[]; after_accept_delay_seconds: number; follow_up_delay_seconds: number }
   removalFailed: boolean

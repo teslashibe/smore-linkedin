@@ -7,6 +7,7 @@ import { Contract, linkedInWorkspace, Refusal } from "./contract"
 import { Folder, privateDisk } from "./ledger"
 import { InboxCache } from "./inboxCache"
 import { importDrafts, listKey } from "./outbox"
+import { campaignAccess, createCampaign } from "./campaign"
 import { OllieFolder, pendingTargeting } from "./ollieFolder"
 import { Tick } from "./tick"
 import { Voice } from "./voice"
@@ -135,6 +136,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   function close() {
     version++
     state.review?.decide(false)
+    state.authorizingCampaign?.cancel()
     voice.cancel()
   }
   function clearSelection() {
@@ -562,8 +564,21 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
     if (action === "filter" && id) { state.selectedLead = undefined; state.filter = id as Filter; return }
     if (action === "listFilter" && id) { state.selectedList = undefined; state.listFilter = id; return }
+    if (action === "defaults") { state.showDefaults = !state.showDefaults; return }
     if (action === "showList") { state.selectedList = id; return }
-    if (action === "showLead") { state.selectedLead = id; return }
+    if (action === "showLead") {
+      if (state.tab === "Lead lists" && id) {
+        const lead = state.cards.find(c => c.row_id === id)
+        if (!lead) throw new Refusal("activity_conflict")
+        state.tab = "Outreach"
+        state.listId = listKey(lead)
+        state.selectedList = undefined
+        state.leadSearch?.SetText("")
+        state.filter = "All"
+      }
+      state.selectedLead = id
+      return
+    }
     if (action === "inboxFilter" && id && state.inboxFilter !== id) { clearSelection(); state.inboxFilter = id as InboxFilter; return }
     if (action === "back") return clearSelection()
     if (action === "settings") return system.OpenExternal(`${base}/app/settings?platform=linkedin&workspace_id=${encodeURIComponent(workspace)}`)
@@ -594,26 +609,89 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
     if ((action === "campaign" || action === "renameList" || action === "campaignName") && state.sender && !auth.readOnly) {
       const sender = state.sender
-      const verify = guardSender(sender)
+      const before = version
+      const guard = guardSender(sender)
+      const verify = () => {
+        guard()
+        if (!visible() || version !== before || !sameSender(sender, state.sender) || !queue.available) throw new Refusal("approval_changed")
+      }
       const [key, campaignId] = action === "campaign" ? JSON.parse(id!) as string[] : [id]
-      const rows = state.cards.filter(c => listKey(c) === key && c.state === "new")
+      const selected = () => state.cards.filter(c => listKey(c) === key && c.state === "new")
+      let rows = selected()
       if (!rows.length) throw new Refusal("activity_conflict")
       const name = action === "renameList" ? (await dialog.PromptAsync({ title: "Lead list name", initial: rows[0].list?.name ?? "" }))?.trim() : undefined
       if (action === "renameList" && !name) return
       if (name && (name.length > 160 || /[\p{Cc}]/u.test(name))) throw new Error("Choose a list name up to 160 characters.")
-      const requested = action === "campaignName" ? (await dialog.PromptAsync({ title: "Workspace campaign name",
-        initial: rows[0].pendingCampaign ?? rows[0].campaign?.name ?? rows[0].list?.name ?? "" }))?.trim() : undefined
+      const requested = action === "campaignName" ? (await dialog.PromptAsync({ title: "New workspace campaign",
+        initial: rows[0].pendingCampaign ?? rows[0].list?.name ?? "" }))?.trim() : undefined
       if (action === "campaignName" && !requested) return
       if (requested && (requested.length > 200 || /[\p{Cc}]/u.test(requested))) throw new Error("Choose a campaign name up to 200 characters.")
       verify()
       const choices = requested || campaignId && campaignId !== "default" ? await workspaceCampaigns(api) : []
       const matches = choices.filter(c => requested ? c.name === requested : c.id === campaignId)
       if (matches.length > 1) throw new Error("Choose a specific campaign from the list. Several have the same name.")
-      const campaign = matches[0]
+      let campaign = matches[0]
       if (requested) state.campaigns = choices
       if (campaignId && campaignId !== "default" && (!campaign || !state.campaigns?.some(c => c.id === campaign.id && c.name === campaign.name))) {
         throw new Error("The campaign changed. Refresh Lead lists.")
       }
+      if (requested && !campaign) {
+        if (!await review("Create workspace campaign?", `${requested}\n\nLead list: ${rows[0].list?.name ?? "Unfiled leads"}\nSender: ${sender.display_name}\nWorkspace: ${workspace}`,
+          "Continue in browser", "S’more requires admin write and LinkedIn read access. The plugin discards this separate sign-in after creating the empty campaign. You may need to revoke it in S’more Settings. Nobody will be enrolled or messaged.")) return
+        verify()
+        const valid = () => {
+          try { verify(); return true } catch { return false }
+        }
+        const access = campaignAccess(blueprint, workspace, ctx.GetService("Http"), loopback(ctx.GetService("Process")),
+          url => system.OpenExternal(url), valid, redraw, () => {
+            state.manualRevoke = true
+            redraw()
+          })
+        state.authorizingCampaign = {
+          name: requested, get waiting() { return access.waiting }, cancel: access.cancel, reopen: access.reopen,
+          async paste() {
+            const url = await dialog.PromptAsync({ title: "Paste the complete return address", secret: true })
+            if (url && valid() && access.waiting) await access.paste(url)
+          },
+        }
+        try {
+          const admin = await access.authorize()
+          if (!admin) return
+          state.authorizingCampaign = undefined
+          redraw()
+          verify()
+          const latest = await workspaceCampaigns(api)
+          if (latest.some(c => c.name === requested)) {
+            state.campaigns = latest
+            throw new Error("This campaign now exists. Choose it from the list.")
+          }
+          const token = rows[0].pendingCampaign === requested && rows[0].creationKey || `li:${system.RandomId()}`
+          await queue.update(q => {
+            for (const row of rows) {
+              const saved = q.cards.find(c => c.row_id === row.row_id)
+              if (!saved || JSON.stringify(saved) !== JSON.stringify(row)) throw new Refusal("activity_conflict")
+              saved.campaign = undefined
+              saved.pendingCampaign = requested
+              saved.creationKey = token
+            }
+          }, verify)
+          rows = selected()
+          const check = () => {
+            verify()
+            if (!rows.length || rows.some(c => c.creationKey !== token || c.pendingCampaign !== requested) ||
+                JSON.stringify(rows) !== JSON.stringify(selected())) throw new Refusal("activity_conflict")
+          }
+          campaign = await createCampaign(admin, requested, token, check)
+          const live = await workspaceCampaigns(api)
+          check()
+          if (!live.some(c => c.id === campaign.id && c.name === requested)) throw new Error("Check the new campaign in S’more, then refresh Lead lists.")
+          state.campaigns = live
+        } finally {
+          state.authorizingCampaign = undefined
+          access.cancel()
+        }
+      }
+      verify()
       const list = name && { id: rows[0].list?.id ?? system.RandomId(), name, member: sender.member_urn }
       await queue.update(q => {
         for (const row of rows) {
@@ -622,7 +700,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
           if (list) saved.list = list
           else {
             saved.campaign = campaign
-            saved.pendingCampaign = campaign ? undefined : requested
+            saved.pendingCampaign = undefined
+            saved.creationKey = undefined
           }
         }
       }, verify)

@@ -446,10 +446,95 @@ test("standalone list import checks identities, authorship and approvals and bin
     await f.press(`showList:${card.list!.id}`)
     Object.assign(f.ctx.GetService("Dialog"), { PromptAsync: async () => "New campaign" })
     await f.press(`campaignName:${card.list!.id}`)
-    assert.equal(queue().cards[0].pendingCampaign, "New campaign")
-    assert.match(f.words(), /Waiting for/)
+    assert.match(f.words(), /Create workspace campaign/)
+    await f.press("cancel")
+    assert.equal(queue().cards[0].pendingCampaign, undefined)
+    assert.deepEqual(f.sent("smore_create_workspace_campaign"), [])
+    const original = f.saved()
+    const service = f.ctx.GetService("Http")
+    const send = service.FetchAsync
+    const state = "B".repeat(43)
+    const code = "C".repeat(43)
+    const access = "admin-access"
+    let attempts = 0
+    let revoked = 0
+    let created = false
+    let requestKey: string | undefined
+    const added = { id: "two", name: "New campaign", type: "lead_list", status: "active" }
+    f.responses.smore_list_workspace_campaigns = () => ({ items: created ? [campaign, added] : [campaign] })
+    let deliver = (_: string) => {}
+    Object.assign(f.ctx.GetService("Process"), { Spawn: () => ({
+      Running: () => true, Kill() {}, Exited: { Connect() {} },
+      Output: { Connect(fn: (stream: string, text: string) => void) {
+        deliver = url => fn("stdout", JSON.stringify({ url }) + "\n")
+        fn("stdout", JSON.stringify({ port: 41234, state, verifier: code, challenge: code }) + "\n")
+      } },
+    }) })
+    Object.assign(service, { async FetchAsync(req: HttpRequest) {
+      if (req.url.endsWith("/oauth/register")) return { ok: true, json: { client_id: "campaign-client" } }
+      if (req.url.endsWith("/oauth/token")) return { ok: true, json: { resource: f.resource, token_type: "Bearer",
+        scope: "linkedin:outreach:read admin:write", access_token: access, refresh_token: "temporary" } }
+      if (req.url.endsWith("/.well-known/oauth-authorization-server")) return { ok: true, json: {
+        issuer: "https://app.makesmores.com", revocation_endpoint: "https://app.makesmores.com/oauth/revoke" } }
+      if (req.url.endsWith("/oauth/revoke")) { revoked++; return { ok: true } }
+      if (req.headers?.Authorization !== `Bearer ${access}`) return send(req)
+      const { id, method, params } = req.json
+      const success = (result: unknown) => ({ ok: true, status: 200, json: { id, jsonrpc: "2.0", result } })
+      if (method === "tools/list") return success({ tools: [{ name: "smore_create_workspace_campaign", inputSchema: { type: "object" } }] })
+      if (params.name === "smore_list_linkedin_connections") return send(req)
+      assert.equal(params.name, "smore_create_workspace_campaign")
+      assert.equal(req.headers?.["X-Workspace-ID"], f.workspaceId)
+      const key = queue().cards[0].creationKey
+      assert.ok(key)
+      requestKey ??= key
+      assert.equal(requestKey, key)
+      assert.equal(req.headers?.["Idempotency-Key"], key)
+      assert.deepEqual(params.arguments, { name: added.name, type: "lead_list", idempotency_key: key })
+      if (!attempts++) return { status: 503 }
+      created = true
+      return success({ structuredContent: added })
+    } })
+    const create = async () => {
+      await f.press(`campaignName:${card.list!.id}`)
+      await f.press("confirm")
+      assert.match(f.words(), /Approve access in your browser/)
+      deliver(`http://127.0.0.1:41234/callback?state=${state}&code=${code}`)
+      await flush()
+    }
+    await f.press(`campaignName:${card.list!.id}`)
+    await f.press("confirm")
+    await f.press("cancel")
+    deliver(`http://127.0.0.1:41234/callback?state=${state}&code=${code}`)
+    await flush()
+    assert.equal(attempts, 0)
+    assert.deepEqual(queue().cards[0], card)
+    const originalListing = f.responses.smore_list_linkedin_connections
+    f.responses.smore_list_linkedin_connections = () => ({ connections: [f.sender],
+      connect_url: f.url.replace(f.workspaceId, "11111111-2222-3333-4444-555555555555") })
+    await create()
+    assert.equal(attempts, 0)
+    assert.deepEqual(queue().cards[0], card)
+    assert.deepEqual(f.saved(), original)
+    f.responses.smore_list_linkedin_connections = originalListing
+    await create()
+    const key = queue().cards[0].creationKey
+    assert.ok(key)
+    assert.equal(queue().cards[0].pendingCampaign, added.name)
+    assert.ok(!f.words().includes("Ask a workspace admin"))
+    await create()
+    assert.equal(attempts, 2)
+    assert.equal(revoked, 3)
+    assert.deepEqual(f.saved(), original)
+    assert.equal(queue().cards[0].campaign?.id, added.id)
+    assert.equal(queue().cards[0].creationKey, undefined)
+    assert.deepEqual(queue().enrollments, [])
     await f.press(`campaign:${card.list!.id}`, campaign.id)
     assert.equal(queue().cards[0].campaign?.id, campaign.id)
+    await f.press(`showLead:${card.row_id}`)
+    assert.ok(f.words().includes(lead.invitation_note))
+    await f.press("showLead")
+    await f.press("tab", "Lead lists")
+    await f.press(`showList:${card.list!.id}`)
     await f.press(`list:${card.list!.id}`)
     assert.ok(f.tree(864).some(w => w.key === `edit:${card.row_id}`))
     await f.press(`showLead:${card.row_id}`)
