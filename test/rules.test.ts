@@ -278,7 +278,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
   let withdrawn = false, removed = false, serial = 0, generation = 1, opened = 0
   const team = { register: () => "ollie", setBadge: (_: string, count: number) => badges.push(count), unregister() {} }
   const listeners = new Set<() => void>()
-  type Account = { workspaceId: string; profile: string }
+  type Account = { workspaceId: string; profile: string; workspaceName?: string }
   const channel = { account: { workspaceId, profile } as Account | null, openAccount: () => { opened++ },
     session: () => sessionId, take: (id: string) => {
     const result = request.get(id)
@@ -295,7 +295,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     Contracts: {
       Use: (name: string) => ({ Get: () => name === "camp.teammates" ? team : channel, Generation: () => generation,
         Changed: { Connect(fn: () => void) {
-          if (name === "camp.smore.mcp") listeners.add(fn)
+          if (name === "camp.smore.mcp.linkedin" || name === "camp.ollie.mcp") listeners.add(fn)
           return { Disconnect: () => listeners.delete(fn) }
         } } }),
       Provide: (name: string, api: Peer) => {
@@ -382,7 +382,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     else w.onPress!()
     await flush()
   }
-  return { ctx, turn, start, lead, sender, policy, defaults, person_id, queue, path, session, dispatched, badges, links, calls, words, tree, control, press,
+  return { ctx, services, turn, start, lead, sender, policy, defaults, person_id, queue, path, session, dispatched, badges, links, calls, words, tree, control, press,
     access, refresh, workspaceId, resource, responses, refusals,
     tools,
     profile, opened: () => opened, changeAccount: (account: Account | null, notify = true) => {
@@ -395,6 +395,68 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     route: (other: boolean) => { routed = other ? { ...member, id: "unrelated", directory: "/another", agent: "someone-else" } : member; changed() },
     sent: (name: string) => calls.filter(c => c.json.params.name === name).map(c => c.json.params.arguments) }
 }
+
+test("Camp uses native LinkedIn sign-in through cancellation, browser approval and workspace verification", async () => {
+  const f = desktop("/local", false)
+  f.changeAccount({ workspaceId: f.workspaceId, profile: f.profile, workspaceName: "Acme" })
+  let probes = 0
+  f.services.Embeds = { Available() { probes++; return true } }
+  let saved = ""
+  Object.assign(f.ctx.GetService("Secrets"), {
+    GetAsync: async () => null,
+    SetAsync: async (_: string, value: string) => { saved = value; return true },
+  })
+  const state = "s".repeat(43)
+  const code = "c".repeat(43)
+  let deliver = (_: string) => {}
+  Object.assign(f.ctx.GetService("Process"), { Spawn: () => ({
+    Running: () => true, Kill() {}, Exited: { Connect() {} },
+    Output: { Connect(fn: (stream: string, text: string) => void) {
+      deliver = url => fn("stdout", JSON.stringify({ url }) + "\n")
+      fn("stdout", JSON.stringify({ port: 41234, state, verifier: code, challenge: code }) + "\n")
+    } },
+  }) })
+  const http = f.ctx.GetService("Http")
+  const send = http.FetchAsync
+  Object.assign(http, { async FetchAsync(req: HttpRequest) {
+    if (req.url.endsWith("/oauth/register")) return { ok: true, json: { client_id: "native" } }
+    if (req.url.endsWith("/oauth/token")) return { ok: true, json: {
+      resource: f.resource, token_type: "Bearer", scope: blueprint.scopes.join(" "),
+      access_token: f.access, refresh_token: f.refresh,
+    } }
+    return send(req)
+  } })
+  const setup = await loadPanel()
+  setup(f.ctx)
+  try {
+    await flush()
+    assert.match(f.words(), /Sign in to S’more/)
+    await f.press("signIn")
+    assert.match(f.words(), /Finish sign-in in your browser/)
+    const stale = deliver
+    await f.press("cancel")
+    await f.press("signIn")
+    assert.equal(f.opened(), 0)
+    assert.equal(f.links.length, 2)
+    assert.equal(new URL(f.links[1]).pathname, "/oauth/authorize")
+    const callback = `http://127.0.0.1:41234/callback?state=${state}&code=${code}`
+    stale(callback)
+    await flush()
+    assert.equal(saved, "")
+    deliver(callback)
+    await flush()
+    assert.match(f.words(), /Use Camp workspace/)
+    assert.match(f.words(), /Acme/)
+    assert.ok(!f.words().includes(f.workspaceId))
+    f.changeAccount({ workspaceId: f.workspaceId, profile: f.profile, workspaceName: "New name" })
+    assert.match(f.words(), /New name/)
+    await f.press("choose")
+    assert.equal(JSON.parse(saved).workspace, f.workspaceId)
+    assert.equal(f.peer().workspaceId, f.workspaceId)
+    assert.equal(f.peer().profile, f.profile)
+    assert.equal(probes, 0)
+  } finally { f.dispose() }
+})
 
 async function standaloneApproval(limited = true) {
   const f = desktop("/local", limited)
