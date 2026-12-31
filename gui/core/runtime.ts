@@ -1205,7 +1205,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
         "Campaign access" : state.phase !== "ready" ? "Sign in" : undefined, state.recording)
       return LinkedInView(ui, palette, state, act, props, url => {
         if (current() && !disposed && !debug.active()) system.OpenExternal(url)
-      }, signIn.render, inspector)
+      }, auth.camp === undefined ? signIn.render : undefined, inspector)
     },
     dispose() { disposed = true; tick.dispose(); close() },
   }
