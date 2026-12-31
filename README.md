@@ -70,6 +70,8 @@ Standalone Desktop stores plaintext approvals, preferences, targeting and inbox 
 
 The inbox cache keeps up to four sender and session combinations and 20 recent threads per combination. Saved messages appear while the plugin checks for updates. Five consecutive matching records let it reuse older pages for up to an hour. Older changes may take that long to appear. **Refresh** checks every page. Cached entries older than seven days are ignored. Signing out leaves local records on this device.
 
+The Dashboard cache keeps up to four sender, workspace and session snapshots of activity totals, campaigns, account status and LinkedIn People. Reopening Dashboard or Leads shows the saved view without fetching those records again. **Refresh** requests the latest records and replaces the saved snapshot. Entries older than seven days are ignored, and the cache stays in the plugin data directory.
+
 ## Development
 
 Use Bun 1.4.4, Node 22.23.4, Python 3.12 and Git. The tests use fixtures, temporary folders and local callbacks. They require no account or live delivery.

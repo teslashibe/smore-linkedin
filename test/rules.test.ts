@@ -10,6 +10,7 @@ import { OllieFolder } from "../gui/core/ollieFolder.ts"
 import { blank, validFile, type Queue } from "../gui/core/queue.ts"
 import { chatTools } from "../gui/core/evidence.ts"
 import { campaignRows, periods, meetings, personStatus } from "../gui/core/dashboard.ts"
+import { DashboardCache } from "../gui/core/dashboardCache.ts"
 
 const checkout = resolve(import.meta.dirname, "..")
 const read = (file: string) => readFileSync(file, "utf8")
@@ -599,6 +600,66 @@ test("standalone approval opens the verified workspace without asking for an ID"
     assert.equal(f.sent("smore_list_linkedin_conversations").length, 1)
     assert.doesNotMatch(f.words(), /workspace ID/i)
     assert.equal(f.links.length, 0)
+  } finally { f.dispose() }
+})
+
+test("Dashboard shows saved activity and keeps ready campaigns first across reload and refresh", async () => {
+  const f = await standaloneApproval(false)
+  f.tools.push({ name: "smore_get_linkedin_outbound_stats", inputSchema: { type: "object" } })
+  const files = new Map<string, string>()
+  const sessionId = JSON.parse(f.session)[2]
+  const app = f.ctx.GetService("App")
+  Object.assign(app, {
+    async ListDataDirAsync() { return [...files.keys()].map(name => ({ name })) },
+    async ReadDataFileAsync(name: string) { return files.get(name) ?? null },
+    async WriteDataFileAsync(name: string, value: string) { files.set(name, value); return { ok: true } },
+    async DeleteDataFileAsync(name: string) { return files.delete(name) },
+  })
+  const now = Date.now()
+  const day = 86400000
+  const totals = (period: 30, invited: number) => ({ period, zone: "Europe/London", loaded: true,
+    current: { from: now - period * day, to: now, invited, accepted: 3, replied: 1, daily: [invited, ...Array(period - 1).fill(0)] },
+    prior: { from: now - 2 * period * day, to: now - period * day, invited: 2, accepted: 1, replied: 0,
+      daily: [2, ...Array(period - 1).fill(0)] } })
+  const campaign = { id: "big", name: "Larger campaign" }
+  const list = { id: "ready-list", name: "Ready list", member: f.sender.member_urn }
+  const person = { id: "contact-big", name: "Alex Chen", title: "Design lead", company: "Oak", url: "https://www.linkedin.com/in/alex",
+    state: "invited", invited: "2025-01-02T00:00:00Z", accepted: "", replied: "", campaign }
+  const seed = DashboardCache(app, f.ctx.GetService("Store").Memory("dashboard-seeding", false),
+    JSON.stringify([f.workspaceId, "/local", sessionId]), f.sender.connection_id, f.sender.member_urn)
+  await seed.directory({ people: [person], campaigns: [campaign] }, () => true)
+  await seed.account({ status: "paused", name: "Account campaign", follow_up_delay_seconds: 3600 }, () => true)
+  await seed.overview(30, totals(30, 1234), () => true)
+  const lead = { ...f.lead, signal_type: "linkedin_post", observed_at: "2025-01-03T10:00:00Z", first_name: "Sam" }
+  const card = { ...lead, row_id: "ready-row", connection_id: f.sender.connection_id, state: "new", detail: "", list, crm: "Open" }
+  files.set("smore-linkedin-queue.json", JSON.stringify({ version: 1, sessions: { [f.session]: { ...blank(), cards: [card] } } }))
+  await f.mount()
+  try {
+    f.tree(864)
+    await flush()
+    await flush()
+    const page = f.words()
+    assert.match(page, /1234/)
+    assert.match(page, /Showing saved activity · Refresh for updates/)
+    const rows = () => f.tree(864).filter(w => w.key?.startsWith("campaignLeads:")).map(w => w.key)
+    assert.deepEqual(rows(), [`campaignLeads:list:${list.id}`, `campaignLeads:${campaign.id}`])
+    assert.equal(f.sent("smore_get_linkedin_outbound_stats").length, 0)
+    assert.equal(f.sent("smore_list_linkedin_people").length, 0)
+    f.responses.smore_get_linkedin_outbound_stats = filters => ({ filters, invitations_sent: 4321, accepted_connections: 12, people_who_replied: 5, daily: [] })
+    f.responses.smore_list_workspace_campaigns = () => ({ items: [{ ...campaign, name: "Fresh campaign", status: "active" }] })
+    f.responses.smore_list_linkedin_people = () => ({ items: [{ ...person, contact_id: person.id, linkedin_url: person.url, invited_at: person.invited, workspace_campaign: campaign }] })
+    await f.press("overview")
+    for (let i = 0; i < 12 && !f.words().includes("4321"); i++) await flush()
+    assert.match(f.words(), /4321/)
+    assert.match(f.words(), /Fresh campaign/)
+    assert.doesNotMatch(f.words(), /Showing saved activity/)
+    assert.deepEqual(rows(), [`campaignLeads:list:${list.id}`, `campaignLeads:${campaign.id}`])
+    assert.equal(f.sent("smore_get_linkedin_outbound_stats").length, 2)
+    const saved = JSON.parse(files.get("dashboard-v1.json")!)
+    assert.equal(saved[0].directory.campaigns[0].name, "Fresh campaign")
+    assert.equal(saved[0].overviews[30].value.current.invited, 4321)
+    assert.equal(saved[0].account.value.status, "active")
+    assert.ok(!files.get("dashboard-v1.json")!.includes(f.access))
   } finally { f.dispose() }
 })
 

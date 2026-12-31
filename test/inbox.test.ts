@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Contract } from "../gui/core/types.ts"
 import { InboxCache } from "../gui/core/inboxCache.ts"
+import { DashboardCache } from "../gui/core/dashboardCache.ts"
 import {
   classifyRefusal, conversationKey, conversationName, conversationPreview, dispatchReply, filterConversations,
   inboxCounts, inboxFilters, listConversations, markConversation, messageLabel, pollReply, readThread, refreshInbox,
@@ -99,6 +100,39 @@ test("private cache separates workspaces and members, expires incremental reads 
   assert.equal(await cache("one", "other").load(), undefined)
   assert.equal(restored.incremental(Date.now() - 3600000), false)
   assert.equal(restored.incremental(Date.now()), true)
+  stored = "broken"
+  assert.equal(await cache().load(), undefined)
+})
+
+test("private dashboard cache separates senders, expires saved activity and accepts valid saved totals", async () => {
+  let stored = ""
+  const app = { async ReadDataFileAsync() { return stored || null },
+    async WriteDataFileAsync(_: string, value: string | Uint8Array) { stored = String(value); return { ok: true } } }
+  let busy = false
+  const lock = { Get: () => busy, Set(value: boolean) { busy = value } } as StoreValue<boolean>
+  const cache = (scope = "one", member = sender.member_urn) => DashboardCache(app, lock, scope, sender.connection_id, member)
+  const now = Date.now()
+  const saved = (period: 7 | 30 | 90 = 30) => ({ period, zone: "Europe/London", loaded: true,
+    current: { from: now - period * 86400000, to: now, invited: 12, accepted: 4, replied: 2, daily: Array(period).fill(0).map((_, i) => i ? 0 : 12) },
+    prior: { from: now - 2 * period * 86400000, to: now - period * 86400000, invited: 3, accepted: 1, replied: 0,
+      daily: [3, ...Array(period - 1).fill(0)] } })
+  const first = cache()
+  const person = { id: "contact", name: "Sam Lee", title: "Design lead", company: "Oak", url: "https://www.linkedin.com/in/sam-lee",
+    state: "not_contacted", invited: "", accepted: "", replied: "" }
+  const campaign = { id: "design", name: "Design teams" }
+  await first.directory({ people: [person], campaigns: [campaign] }, () => true)
+  await first.account({ status: "paused", name: "Account campaign", follow_up_delay_seconds: 3600 }, () => true)
+  await first.overview(30, saved(), () => true)
+  const restored = await cache().load()
+  assert.deepEqual(restored?.directory?.people, [person])
+  assert.deepEqual(restored?.directory?.campaigns, [campaign])
+  assert.equal(restored?.account?.value.status, "paused")
+  assert.deepEqual(restored?.overviews[30]?.value, saved())
+  assert.equal(restored?.overviews[7], undefined)
+  assert.equal(await cache("two").load(), undefined)
+  assert.equal(await cache("one", "other").load(), undefined)
+  stored = JSON.stringify(JSON.parse(stored).map((row: { at: number }) => ({ ...row, at: row.at - 8 * 24 * 3600000 })))
+  assert.equal(await cache().load(), undefined)
   stored = "broken"
   assert.equal(await cache().load(), undefined)
 })
