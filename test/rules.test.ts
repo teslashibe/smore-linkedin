@@ -448,6 +448,9 @@ test("Camp uses native LinkedIn sign-in through cancellation, browser approval a
     assert.match(f.words(), /Use Camp workspace/)
     assert.match(f.words(), /Acme/)
     assert.ok(!f.words().includes(f.workspaceId))
+    f.changeAccount({ workspaceId: f.workspaceId, profile: f.profile, workspaceName: f.workspaceId })
+    assert.match(f.words(), /Current Camp workspace/)
+    assert.ok(!f.words().includes(f.workspaceId))
     f.changeAccount({ workspaceId: f.workspaceId, profile: f.profile, workspaceName: "New name" })
     assert.match(f.words(), /New name/)
     await f.press("choose")
@@ -455,6 +458,39 @@ test("Camp uses native LinkedIn sign-in through cancellation, browser approval a
     assert.equal(f.peer().workspaceId, f.workspaceId)
     assert.equal(f.peer().profile, f.profile)
     assert.equal(probes, 0)
+  } finally { f.dispose() }
+})
+
+test("LinkedIn shows the current shared Camp workspace name without prompting for another login", async () => {
+  const f = desktop("/local", false)
+  const requests = new Map<string, string>()
+  const channel = {
+    profile: f.profile, workspaceId: f.workspaceId, workspaceName: "North Shore", generation: 1,
+    sidebarRequest(body: string) {
+      const rpc = JSON.parse(body)
+      const result = rpc.method === "tools/list" ? { tools: f.tools } :
+        { structuredContent: f.responses[rpc.params.name](rpc.params.arguments) }
+      requests.set(String(rpc.id), JSON.stringify({ status: 200, json: { id: rpc.id, jsonrpc: "2.0", result } }))
+      return String(rpc.id)
+    },
+    result(id: string) { return requests.get(id) ?? null },
+  }
+  f.changeAccount(channel)
+  let reads = 0
+  Object.assign(f.ctx.GetService("Secrets"), { GetAsync() { reads++; return null } })
+  const setup = await loadPanel()
+  setup(f.ctx)
+  try {
+    f.route(false)
+    await flush()
+    assert.equal(f.peer().workspaceId, f.workspaceId)
+    assert.ok(requests.size > 0)
+    await f.press("tab", "Settings")
+    assert.match(f.words(), /North Shore/)
+    assert.ok(!f.words().includes(f.workspaceId))
+    assert.equal(reads, 0)
+    assert.equal(f.links.length, 0)
+    assert.equal(f.calls.length, 0)
   } finally { f.dispose() }
 })
 
