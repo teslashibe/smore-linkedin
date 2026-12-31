@@ -1563,6 +1563,23 @@ test("Campaigns with identical names keep separate totals and account-only invit
   assert.deepEqual(rows.map(c => [c.id, c.invited, c.accepted, c.replied]), [["", 1, 0, 1], ["2", 1, 0, 1], ["1", 0, 0, 0]])
 })
 
+test("Campaigns with drafts ready to review come before larger campaigns without any", () => {
+  const big = { id: "big", name: "Larger campaign" }
+  const smaller = { id: "small", name: "Campaign with drafts" }
+  const empty = { id: "empty", name: "Another campaign" }
+  const people = [big, smaller].flatMap(campaign => Array.from({ length: campaign === big ? 10 : 2 }, (_, i) => ({
+    id: campaign.id + i, name: "Sam", title: "", company: "", url: "https://www.linkedin.com/in/sam" + campaign.id + i,
+    state: "invited", invited: "sent", accepted: "", replied: "", campaign,
+  })))
+  const base = { state: "new", profile_url: "https://www.linkedin.com/in/sam", connection_id: "test", detail: "", row_id: "new" } as Queue["cards"][number]
+  const cards: Queue["cards"] = [{ ...base, profile_url: base.profile_url + "small", campaign: smaller },
+    { ...base, profile_url: base.profile_url + "big", row_id: "unqualified", campaign: big, crm: "Unqualified" }]
+  const rows = campaignRows({ loading: false, campaigns: [big, empty, smaller], people }, cards)
+  assert.deepEqual(rows.map(c => c.id), [smaller.id, big.id, empty.id])
+  assert.equal(rows[0].outbox, 1)
+  assert.equal(rows[1].outbox, 0)
+})
+
 test("Enrolled cards do not count as sent invitations or duplicate LinkedIn People", () => {
   const campaign = { id: "1", name: "Design" }
   const url = "https://www.linkedin.com/in/sam"

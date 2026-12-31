@@ -1,6 +1,6 @@
 {
   "name": "smore-linkedin",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "license": "MIT",
   "description": "Find LinkedIn prospects, review outreach and reply in OpenCode Desktop.",
