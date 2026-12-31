@@ -4,15 +4,18 @@ import type { Receipt, Settings } from "./types"
 
 export type Input = Record<string, unknown>
 export type ICP = { connection_id: string; icp: string; signals: string[]; sequence_preferences: string; threshold?: number }
+export const crmStatuses = ["New", "Open", "Working", "Qualified", "Unqualified"] as const
+export type CrmStatus = typeof crmStatuses[number]
 export type Card = EnrollmentRow & { connection_id: string; state: RowResult["state"] | "new"; detail: string; key?: string; restage?: true
-  list?: { id: string; name: string; member: string }; campaign?: CampaignChoice; pendingCampaign?: string; creationKey?: string }
+  list?: { id: string; name: string; member: string }; campaign?: CampaignChoice; pendingCampaign?: string; creationKey?: string; crm?: CrmStatus }
 type Enrollment = { key: string; sender_urn: string; request: Input; ids: string[] }
 export type Activation = {
   revision: number; sender: string; review: SequenceReview; state: "new" | SequenceResult["state"]
   detail: string; key?: string; request?: Input; restage?: true; conflictRevision?: number; offConnection?: string
 }
 export type Reply = { key: string; args: ReplyArgs; receipt: Receipt; sender_urn?: string }
-export type Queue = { cards: Card[]; activations: Activation[]; replies: Reply[]; enrollments: Enrollment[] }
+type ContactStatus = { connection: string; member: string; contact: string; status: CrmStatus }
+export type Queue = { cards: Card[]; activations: Activation[]; replies: Reply[]; enrollments: Enrollment[]; statuses?: ContactStatus[] }
 export interface ProfileLocks {
   reply(member: string, conversation: string, anchor: string): boolean
   sequence(member: string, revision: number): boolean
@@ -60,6 +63,8 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
   if (kind === "settings") return !!value && "channel" in value && record(value.channel) && typeof value.learningEnabled === "boolean"
   const q = value as Queue
   if (!q || ![q.cards, q.activations, q.replies, q.enrollments].every(Array.isArray)) return false
+  if (q.statuses !== undefined && (!Array.isArray(q.statuses) || q.statuses.some(s =>
+    !s || !text(s.connection) || !text(s.member) || !text(s.contact) || !crmStatuses.includes(s.status)))) return false
   const keys = new Set<string>()
   const ids = new Set<string>()
   function unique(key: string) {
@@ -84,6 +89,7 @@ export function validFile(value: Files[keyof Files], kind: keyof Files, cited: (
         (c.campaign !== undefined && (!text(c.campaign?.id) || !text(c.campaign.name))) ||
         (c.pendingCampaign !== undefined && (!text(c.pendingCampaign) || !!c.campaign || c.pendingCampaign.length > 200)) ||
         (c.creationKey !== undefined && (!c.pendingCampaign || !text(c.creationKey) || !/^li:[a-zA-Z0-9_-]{1,120}$/.test(c.creationKey))) ||
+        (c.crm !== undefined && !crmStatuses.includes(c.crm)) ||
         !["new", "enrolled", "skipped", "blocked", "checking"].includes(c.state) || c.key !== saved?.key ||
         (c.restage !== undefined && (c.restage !== true || c.state !== "blocked")) ||
         (saved && !exactRow(c, saved.request, saved.row)) ||

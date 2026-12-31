@@ -171,8 +171,8 @@ class Research:
 def stage(folder, workspace, connection, member, session, leads, name="New prospects", campaign="", confirmed=False):
     if not re.fullmatch(r"ses_[a-zA-Z0-9_-]{1,120}", session) or not workspace or not connection or not member:
         raise ValueError("Use the current Desktop session, workspace and sender.")
-    if not isinstance(leads, list) or not 1 <= len(leads) <= 100:
-        raise ValueError("Supply a JSON array of 1 to 100 drafts on stdin.")
+    if not isinstance(leads, list) or not 1 <= len(leads) <= 1000:
+        raise ValueError("Supply a JSON array of 1 to 1,000 drafts on stdin.")
     if folder.name != "smore-linkedin" or folder.parent.name != "plugin-data" or not folder.is_absolute():
         raise ValueError("Use the draft folder shown in Settings.")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -183,7 +183,7 @@ def stage(folder, workspace, connection, member, session, leads, name="New prosp
         raise ValueError("Confirm authorship of the first 100 invitations and 100 second messages first.")
     data = json.dumps(dict(workspace=workspace, connection=connection, member=member, session=session, leads=leads,
                            name=name, campaign=campaign, confirmed=confirmed))
-    if len(data) > 1000000:
+    if len(data) > 5000000:
         raise ValueError("Split this draft batch.")
     with tempfile.NamedTemporaryFile(dir=folder, mode="w") as tmp:
         tmp.write(data)

@@ -1,13 +1,16 @@
-import type { Card, Activation, Reply } from "./queue"
+import type { Card, Activation, Reply, CrmStatus } from "./queue"
 import type { CampaignChoice, Policy, Sender } from "../adapter"
 import type { Conversation, InboxFilter, Thread } from "../inbox"
 import type { Settings, Phase } from "./types"
+import type { Directory, Overview, Period } from "./dashboard"
 
 export type SenderChoice = Sender & { can_send: boolean; status: string; confirmed_linkedin_sends_count?: number }
-export type Tab = "Outreach" | "Inbox" | "Settings" | "Lead lists"
+export type Tab = "Dashboard" | "Leads" | "Lists" | "Outreach" | "Inbox" | "Settings"
 export type Filter = "New" | "Enrolled" | "Skipped" | "All"
-export type Action = "open" | "signIn" | "limited" | "paste" | "reopen" | "cancel" | "choose" | "reload" |
+export type Action = "open" | "signIn" | "paste" | "reopen" | "cancel" | "choose" | "reload" |
   "tab" | "filter" | "inboxFilter" | "tick" | "source" | "profile" | "edit" | "save" | "back" | "skip" | "import" |
+  "period" | "overview" | "campaignLeads" | "person" | "personProfile" | "personThread" | "personFilter" | "morePeople" | "needsReply" |
+  "crm" | "localCampaign" | "queueLeads" |
   "list" | "showList" | "showLead" | "listFilter" | "defaults" | "renameList" | "campaign" | "campaignName" | "refreshLists" |
   "enroll" | "batch" | "sequence" | "thread" | "refresh" | "reply" | "dictate" | "mark" | "check" |
   "settings" | "connect" | "sender" | "workspace" | "signOut" | "learning" | "threshold" | "cadence" | "microphone"
@@ -23,6 +26,16 @@ export interface Panel {
   cachedThread?: boolean
   partialInbox?: boolean
   dataDirectory?: string
+  period?: Period
+  overview?: Overview
+  directory?: Directory
+  personId?: string
+  personFilter?: string
+  peopleLimit?: number
+  campaignFilter?: CampaignChoice
+  localCampaigns?: CampaignChoice[]
+  contactCrm?: Record<string, CrmStatus>
+  inboxLoaded?: boolean
   listId?: string
   selectedList?: string
   selectedLead?: string

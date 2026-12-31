@@ -1,4 +1,5 @@
 import type { BeforeSend, Contract, Dispatch, Writing } from "./core/types"
+import type { Person } from "./core/dashboard"
 
 type Data = Record<string, unknown>
 export type Persist = (key: string, exactRequest: Data) => Promise<void>
@@ -237,9 +238,38 @@ export async function workspaceCampaigns(api: Contract) {
   return result
 }
 
+export async function senderPeople(api: Contract, sender: Sender, verify: () => void) {
+  const contacts = new Map<string, Person>()
+  const stamp = (value: unknown) => {
+    if (value == null || value === "") return ""
+    if (!timestamp(value)) throw new Error("Check the LinkedIn activity dates.")
+    return String(value)
+  }
+  verify()
+  for await (const page of pages(api, "smore_list_linkedin_people", { connection_id: sender.connection_id })) {
+    verify()
+    for (const p of records(page.items)) {
+      const c = p.workspace_campaign
+      if (!text(p.contact_id) || !text(p.state) || (p.connection_id && p.connection_id !== sender.connection_id) ||
+          (p.sender_urn && p.sender_urn !== sender.member_urn)) throw new Error("Check the LinkedIn contact.")
+      let campaign: CampaignChoice | undefined
+      if (c != null) {
+        if (!record(c) || !text(c.id) || !text(c.name)) throw new Error("Check the workspace campaign.")
+        campaign = { id: c.id, name: c.name }
+      }
+      contacts.set(p.contact_id, { id: p.contact_id, name: text(p.name) ? p.name : "LinkedIn member",
+        title: text(p.title) ? p.title : "", company: text(p.company) ? p.company : "", state: p.state,
+        url: text(p.linkedin_url) && profile(p.linkedin_url, true) ? p.linkedin_url : "",
+        invited: stamp(p.invited_at), accepted: stamp(p.accepted_at), replied: stamp(p.first_replied_at ?? p.replied_at), campaign })
+    }
+    if (contacts.size > 25000) throw new Error("Check this large contact list in S’more.")
+  }
+  return [...contacts.values()]
+}
+
 async function verifyCampaign(api: Contract, choice: CampaignChoice) {
   if (!(await workspaceCampaigns(api)).some(c => c.id === choice.id && c.name === choice.name)) {
-    throw new Error("The workspace campaign changed. Choose it again in Lead lists.")
+    throw new Error("The workspace campaign changed. Choose it again in Lists.")
   }
 }
 

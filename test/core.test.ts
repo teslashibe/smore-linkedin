@@ -5,9 +5,21 @@ import { Guard, locked, skip, reconcile } from "../gui/core/guard.ts"
 import { Tick } from "../gui/core/tick.ts"
 import { Voice, learn, examples, suggest } from "../gui/core/voice.ts"
 import { Settings, allowed, settingsView, titles } from "../gui/core/settings.ts"
-import { Surface, visible, type ViewState } from "../gui/core/surface.ts"
+import type { ViewState } from "../gui/core/surface.ts"
 import { tokens, Tokens } from "../gui/core/tokens.ts"
 import type { Adapter, Blueprint, Contract, Item, Sample, Source } from "../gui/core/types.ts"
+
+async function loadSurface() {
+  const load = () => import("../gui/core/surface.ts")
+  if (process.versions.bun) return load()
+  const { registerHooks } = await import("node:module")
+  const core = new URL("../gui/core/", import.meta.url).href
+  const hooks = registerHooks({ resolve(id, options, next) {
+    return next(options.parentURL?.startsWith(core) && /^\.\/[\w-]+$/.test(id) ? `${id}.ts` : id, options)
+  } })
+  try { return await load() } finally { hooks.deregister() }
+}
+const { Surface, visible } = await loadSurface()
 
 const blueprint: Blueprint = { id: "smore-example", name: "Example", role: "Review", slash: "/example",
   shortcut: "alt+shift+e", scopes: ["agents:read"], requiredTools: [], settings: [{ key: "account", label: "Account", initial: "" }] }

@@ -218,7 +218,7 @@ test("wrong workspaces and missing required consent never enable calls or persis
 test("the approved workspace must pass the normal verification before it is saved", async () => {
   const f = fixture(linkedin)
   f.options.scope = readScopes.join(" ")
-  await f.grant.start("limited")
+  await f.grant.start()
   await f.grant.accept(callback)
   const fetch = f.http.FetchAsync
   const listing = { connections: [], connect_url: `${origin()}/app/settings?workspace_id=${space}&platform=linkedin` }
@@ -251,7 +251,7 @@ test("a channel without an authorized discovery tool cannot start a workspace lo
     { ...linkedin.workspaceDiscovery, tool: "smore_submit_linkedin_message" }]) {
     const f = fixture({ ...linkedin, workspaceDiscovery })
     f.options.scope = readScopes.join(" ")
-    await f.grant.start("limited")
+    await f.grant.start()
     await f.grant.accept(callback)
     assert.equal(f.grant.canDiscover, false)
     await f.grant.discover(linkedInWorkspace, f.api.tools)
@@ -318,36 +318,40 @@ test("full consent can yield a partial grant with just the advertised and author
   assert.doesNotMatch(JSON.stringify(f.grant), /private-access|private-refresh|new-access|new-refresh/)
 })
 
-test("limited sign-in is an explicit choice after a refused full request and never asks for an empty scope", async () => {
+test("sign-in requests all permissions on retry after a refusal and never asks for an empty scope", async () => {
   const f = fixture(linkedin)
   await f.grant.start()
   await f.grant.accept(callback.replace(`code=${code}`, "error=invalid_scope"))
   assert.equal(f.grant.phase, "signed_out")
-  assert.match(f.grant.message, /Read-only sign-in/)
+  assert.match(f.grant.message, /S’more admin/)
+  assert.doesNotMatch(f.grant.message, /Read-only sign-in/)
   assert.equal(f.links.length, 1)
   assert.equal(f.requests.length, 1)
-  await f.grant.start("limited")
-  assert.equal(new URL(f.links[1]).searchParams.get("scope"), readScopes.join(" "))
+  await f.grant.start()
+  assert.equal(new URL(f.links[0]).searchParams.get("scope"), linkedin.scopes.join(" "))
+  assert.equal(new URL(f.links[1]).searchParams.get("scope"), linkedin.scopes.join(" "))
   f.options.scope = readScopes.join(" ")
   await f.grant.accept(callback)
   await f.grant.choose(space, f.api.tools)
   assert.equal(f.grant.phase, "ready")
   assert.equal(f.grant.limited, true)
   assert.deepEqual(f.grant.scopes, readScopes)
-  const empty = fixture({ ...linkedin, optionalScopes: linkedin.scopes })
-  await empty.grant.start("limited")
+  const empty = fixture({ ...linkedin, scopes: [] })
+  await empty.grant.start()
   assert.equal(empty.grant.phase, "error")
   assert.equal(empty.requests.length, 0)
   assert.equal(empty.links.length, 0)
 })
 
-test("a limited request rejects extra permissions and workspace checks cannot dispatch a tool", async () => {
+test("sign-in rejects unrequested permissions and workspace checks cannot dispatch a tool", async () => {
   const f = fixture(linkedin)
-  await f.grant.start("limited")
+  f.options.scope = [...linkedin.scopes, "admin:write"].join(" ")
+  await f.grant.start()
   await f.grant.accept(callback)
   assert.equal(f.grant.phase, "error")
   assert.equal(f.vault.size, 0)
   assert.deepEqual(f.grant.scopes, [])
+  f.options.scope = linkedin.scopes.join(" ")
   await f.grant.start()
   await f.grant.accept(callback)
   let release!: () => void

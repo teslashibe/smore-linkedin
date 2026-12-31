@@ -27,12 +27,12 @@ export async function importDrafts(app: Pick<AppService, "ReadDataFileAsync" | "
   const file = `drafts-${session}.json`
   const text = await app.ReadDataFileAsync(file)
   if (text === null) return 0
-  if (text.length > 1000000) throw new Error("Shorten this draft batch.")
+  if (text.length > 5000000) throw new Error("Shorten this draft batch.")
   const data = JSON.parse(text)
   if (data?.session !== session || Object.keys(data).some(k => !envelope.has(k)) || data.workspace !== workspace ||
       data.connection !== sender.connection_id || !nonempty(data.name) || data.name.length > 160 || /[\p{Cc}]/u.test(data.name) ||
       typeof data.confirmed !== "boolean" || typeof data.campaign !== "string" ||
-      data.member !== sender.member_urn || !Array.isArray(data.leads) || !data.leads.length || data.leads.length > 100) {
+      data.member !== sender.member_urn || !Array.isArray(data.leads) || !data.leads.length || data.leads.length > 1000) {
     throw new Error("Check the workspace, sender and session for these drafts.")
   }
   const leads: Lead[] = data.leads.map((row: unknown): Lead => {

@@ -10,19 +10,33 @@ In OpenCode Desktop, use a release of the app that supports GUI plugin contract 
 
 Camp supplies `openwork-python` for the browser callback. Standalone users can use **Paste return address** when the callback helper is unavailable. The research helper requires Python 3.11 or later and a separate authorized S’more API key in `SMORE_API_KEY` or the macOS Keychain service `smore-api-key`. You can also use an authorized S’more MCP connection. The skill never reads your panel token.
 
-1. Choose **Full sign-in** to send replies and approve outreach, or **Read-only sign-in** to browse your inbox and activity. Approve your workspace in the browser. If the browser can’t return to the sidebar, select **Paste return address** and paste the complete return address there.
+1. Choose **Sign in** and approve your workspace in the browser. If the browser can’t return to the sidebar, select **Paste return address** and paste the complete return address there.
 2. In Camp, approve the workspace you selected in Camp and choose **Use Camp workspace**. The standalone plugin finds the workspace you approved automatically. If it can’t verify access, choose **Try again**.
 3. Choose a connected LinkedIn sender. A standalone read-only session keeps this choice in memory. Use the picker in **Inbox** or **Settings** to switch senders. If none are available, follow **Connect LinkedIn in S’more**, then reload. Check the sender’s working hours, time zone and account limits. **Edit in S’more Settings** opens the website.
 
-Full sign-in requests LinkedIn outreach read, send and cancel permissions, activity and inbox read access, automation write and approval, outbound list read access and research read access. Some actions require workspace administrator approval or enabled features. **Read-only sign-in** requests only the three LinkedIn read permissions. You can still review stored conversations when a fresh check is unavailable.
+Sign in requests LinkedIn outreach read, send and cancel permissions, activity and inbox read access, automation write and approval, outbound list read access and research read access. Your workspace determines which actions you can use. If you have a saved read-only session, sign out and sign in again to request all permissions. You can still review stored conversations when a fresh check is unavailable.
+
+## Check activity and manage leads
+
+**Dashboard** opens first. Compare the last 7, 30 or 90 days with the previous period in your sender’s time zone. Select a campaign to see its leads. The panel builds campaign totals from LinkedIn People and local drafts. Meeting counts use conversations marked **Meeting booked**.
+
+In **Leads**, select a prospect to review their activity or change their local status: New, Open, Working, Qualified or Unqualified. Accepted and Replied show LinkedIn activity. Open a draft in **Outbox** to edit the invitation before you approve it.
+
+## Comment on the plugin
+
+Open a local chat, then choose **Debug → Comment** in the LinkedIn panel. On narrow screens, look for the code icon next to Refresh. Click a control, drag a rectangle or leave the selection empty to comment on the whole panel. Describe the change and choose **Add to chat**. You can add more comments before sending. Choose **Debug** again to hide the toolbar.
+
+While **Comment** is on, selecting a control leaves its usual action untouched, even on an approval screen. The quote includes your words, the panel and any selected coordinates. Where possible, it identifies the control and its source file. The plugin leaves out screenshots, sender details, prospect names and message text. To edit the installed copy and get line numbers for unique matches, open the folder you installed from as your chat workspace.
 
 ## Find prospects and review invitations
 
 Ask the `smore-linkedin-leads` skill to “Find three active prospects like the people who reply to our campaigns.” The skill asks whether to analyze all senders in your workspace, the selected sender or a subset. It recommends all senders and shows pooled and individual results. It checks previous contacts across the whole workspace regardless of the analysis scope. Research and writing can use workspace credits.
 
-In **Lead lists**, search by list, prospect or company. Select a list to see who needs a note, which campaign will receive the leads and which limits, hours and delays apply to your sender. Standalone Desktop checks for a staged list when the session loads. Use **Import drafts** for a list prepared while the panel was open. The plugin verifies the workspace, session, connection and LinkedIn member, then checks LinkedIn People and existing cards for duplicates.
+In **Lists**, search by list, prospect or company. Select a list to see who needs a note, which campaign will receive the leads and which limits, hours and delays apply to your sender. Standalone Desktop checks for a staged list when the session loads. Use **Import drafts** for a list prepared while the panel was open. The plugin verifies the workspace, session, connection and LinkedIn member, then checks LinkedIn People and existing cards for duplicates.
 
 Choose an active workspace campaign or leave **Account campaign only** selected to use the sender’s defaults. Renaming a list leaves the campaign untouched. Select a prospect to open their draft or use **Open in Outbox** to review the whole list.
+
+**Set campaign** can also give drafts a local campaign name. Review checks for an exact match in your workspace. If several campaigns match, choose one in **Lists**. If none match, the review shows **Account campaign only**. You can cancel and create the workspace campaign first.
 
 Owners and admins can use **Create campaign**. An exact match selects an existing campaign. For a new name, review the empty campaign and approve a separate browser sign-in for `admin:write` and `linkedin:outreach:read`. The plugin checks the workspace and discards this sign-in after the request. If S’more doesn’t support automatic revocation, remove **S’more LinkedIn campaign creation** in **Settings → Connections → MCP and API**. Your usual sign-in stays connected. Creating a campaign never enrolls anyone or resumes sending.
 
@@ -31,7 +45,7 @@ Write your first 100 invitation notes and first 100 personal messages after acce
 - **Outbox:** Open the profile and source, check the evidence, then edit or skip the lead. `icp_match` means the profile fits your criteria without a separate trigger. An invitation needs a nonempty note within the sender’s limit, up to 300 characters. The optional message after acceptance can be up to 1,000 characters.
 - **Review & enroll:** Check the sender, campaign, policy, recipients, tracking period and exact text. An empty personal message leaves previously approved account messages and sequences in place. The review shows any details S’more can add for a new contact. Existing contacts stay unchanged. Cancel to leave the review without enrolling anyone.
 - **Sequences:** In Camp, ask your teammate to prepare the messages after acceptance, follow-up, email request and thank-you. Templates can use `{first_name}` and `{company}`. Preview them with a person in LinkedIn People. Check the text and delays before choosing **Approve sequence**. S’more retains sender exceptions and stops on reply.
-- **Inbox** opens first. Search by name or company within the selected sender’s conversations. The counts for **Needs reply**, **Waiting on them**, **Meeting booked** and **All** follow your search. **Refresh** requests a fresh check when available. In a wide panel the first conversation opens beside the list and stays open while you search. In a narrow panel, scroll sideways to see all the tabs and use **← Inbox** to return from a conversation.
+- **Inbox:** Search by name or company within the selected sender’s conversations. The counts for **Needs reply**, **Waiting on them**, **Meeting booked** and **All** follow your search. **Refresh** requests a fresh check when available. In a wide panel the first conversation opens beside the list and stays open while you search. In a narrow panel, scroll sideways to see all the tabs and use **← Inbox** to return from a conversation.
 - **Replies:** Read the invitation and message history, then type a reply or press `Mod+Alt+M` to start or stop local dictation. Links are allowed. Check the recipient, sender and exact text before confirming. **Mark done** keeps the conversation under **All**. **Needs reply** puts it back on your list.
 
 **Refresh** in Outbox checks the sender, policy, inbox pages and pending approvals. Hourly checks start off. In Camp, you can schedule **Signal hunt** and **Inbox check**. Both start off. If a charge is uncertain, check it in S’more before repeating a lookup.
@@ -52,7 +66,7 @@ If S’more refuses a request, check the reason in the thread or under **Outbox 
 
 The panel calls `https://app.makesmores.com/api/v1/mcp` with a workspace-bound OAuth grant. The OS keychain entry is `smore.oauth.smore-linkedin`. Changing accounts, switching workspaces or signing out of Camp disconnects the previous grant. **Sign out** removes the local grant. If prompted, finish revoking access under **S’more Settings → Connections → MCP and API**. Check **Automations** if Camp cannot confirm a scheduled pause.
 
-Standalone Desktop stores plaintext approvals, preferences, targeting and inbox history in the private plugin data directory. It separates workspaces, folders and sessions. On a full sign-in it copies the active session from `.opencode/smore-linkedin-{queue,settings,icp}.json` and removes the old file only after verifying every session in it. Keep any remaining copies private and out of Git. Camp keeps its managed teammate folder.
+Standalone Desktop stores plaintext approvals, preferences, targeting and inbox history in the private plugin data directory. It separates workspaces, folders and sessions. With write access it copies the active session from `.opencode/smore-linkedin-{queue,settings,icp}.json` and removes the old file only after verifying every session in it. Keep any remaining copies private and out of Git. Camp keeps its managed teammate folder.
 
 The inbox cache keeps up to four sender and session combinations and 20 recent threads per combination. Saved messages appear while the plugin checks for updates. Five consecutive matching records let it reuse older pages for up to an hour. Older changes may take that long to appear. **Refresh** checks every page. Cached entries older than seven days are ignored. Signing out leaves local records on this device.
 

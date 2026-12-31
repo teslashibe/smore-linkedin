@@ -9,6 +9,7 @@ import { citedSignal } from "../gui/adapter.ts"
 import { OllieFolder } from "../gui/core/ollieFolder.ts"
 import { blank, validFile, type Queue } from "../gui/core/queue.ts"
 import { chatTools } from "../gui/core/evidence.ts"
+import { campaignRows, periods, meetings, personStatus } from "../gui/core/dashboard.ts"
 
 const checkout = resolve(import.meta.dirname, "..")
 const read = (file: string) => readFileSync(file, "utf8")
@@ -269,7 +270,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
   type Peer = { workspaceId: string; profile: string; request(id: string): boolean; take(id: string): string | null; disconnect(): void }
   let peer!: Peer
   let routed: typeof member | null = null
-  let changed!: () => void, dispose!: () => void, render!: (view: { dark: boolean }, props: Partial<PanelProps>) => Widget
+  let changed!: () => void, dispose!: () => void, render!: (view: Pick<View, "dark" | "Memo">, props: Partial<PanelProps>) => Widget
   let header!: (view: { Handler(fn: () => void): () => void }, props: SessionHeaderSlotProps) => Widget | null
   const toggles: string[] = []
   let withdrawn = false, removed = false, serial = 0, generation = 1, opened = 0
@@ -283,6 +284,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     return result
   } }
   const services: Record<string, unknown> = {
+    Composer: { Active: () => true, Directory: () => directory, Quotable: () => true, Focus() {} },
     Store: { Memory: (key: string, initial: unknown) => ({
       Get: () => memory.get(key) ?? initial, Set: (value: unknown) => memory.set(key, value),
     }) },
@@ -330,7 +332,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     CreateSignal: () => ({ Fire() {}, Version: () => 1 }),
     CreateEditor() {
       let text = ""
-      return { Text: () => text, SetText: (s: string) => { text = s }, Changed: { Connect() {} }, KeyPressed: { Connect() {} } }
+      return { Text: () => text, SetText: (s: string) => { text = s }, Focus() {}, Changed: { Connect() {} }, KeyPressed: { Connect() {} } }
     },
     AddSlot(spec: { at: string; render: typeof header }) { if (spec.at === "session.header") header = spec.render },
     AddCommand() {}, AddPanel(spec: { render: typeof render }) { render = spec.render },
@@ -352,10 +354,17 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     if (!answer) throw new Error("Missing answer")
     return JSON.parse(answer)
   }
+  const memo = new Map<string, { version: MemoVersion; value: UiNode | null }>()
   const tree = (width = 470, height = 714, dark = false) => {
     const all: Widget[] = []
     function walk(node: Widget) { all.push(node); node.children?.forEach(walk) }
-    walk(render({ dark }, { width, height, active: true }))
+    walk(render({ dark, Memo(key, version, build) {
+      const saved = memo.get(key)
+      if (saved && saved.version === version) return saved.value
+      const value = build() ?? null
+      memo.set(key, { version, value })
+      return value
+    } }, { width, height, active: true }))
     return all
   }
   const words = () => tree().map(w => w.text).filter(Boolean).join("\n")
@@ -366,7 +375,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     return result
   }
   async function press(id: string, value?: string) {
-    const w = control(id)
+    const w = control(id === "tab" ? `tab-${value}` : id)
     if (w.onChange) w.onChange({ value: value ?? "" })
     else w.onPress!()
     await flush()
@@ -421,7 +430,7 @@ test("standalone list import checks identities, authorship and approvals and bin
   })
   await f.mount()
   try {
-    await f.press("tab", "Lead lists")
+    await f.press("tab", "Lists")
     for (const change of [{ session: "other" }, { workspace: "other" }, { member: "other" }, { connection: "other" },
         { confirmed: false }, { state: "approved" }, { leads: [{ ...lead, key: "approved" }] }]) {
       files.set(path, JSON.stringify({ ...data, ...change }))
@@ -532,8 +541,12 @@ test("standalone list import checks identities, authorship and approvals and bin
     assert.equal(queue().cards[0].campaign?.id, campaign.id)
     await f.press(`showLead:${card.row_id}`)
     assert.ok(f.words().includes(lead.invitation_note))
+    await f.press(`crm:${card.row_id}:Working`)
+    assert.equal(queue().cards[0].crm, "Working")
+    await f.press(`crm:${card.row_id}:Open`)
+    assert.equal(queue().cards[0].crm, "Open")
     await f.press("showLead")
-    await f.press("tab", "Lead lists")
+    await f.press("tab", "Lists")
     await f.press(`showList:${card.list!.id}`)
     await f.press(`list:${card.list!.id}`)
     assert.ok(f.tree(864).some(w => w.key === `edit:${card.row_id}`))
@@ -1468,8 +1481,294 @@ test("refresh never carries an unsent reply over to another recipient", () => wi
   assert.deepEqual(f.sent("smore_submit_linkedin_message"), [])
 }))
 
-test("Inbox opens first, searches locally and shows the list beside the thread only when wide", () => windowTest(async f => {
-  assert.equal(f.control("tab").value, "Inbox")
+test("Dashboard periods use sender midnight and compare the same time of day across daylight saving", () => {
+  const now = Date.parse("2026-03-11T16:02:01.123Z")
+  const ranges = periods(7, "America/Los_Angeles", now)
+  assert.equal(new Date(ranges.current.from).toISOString(), "2026-03-05T08:00:00.000Z")
+  assert.equal(new Date(ranges.prior.to).toISOString(), "2026-03-04T17:02:01.123Z")
+  assert.equal(new Date(ranges.prior.from).toISOString(), "2026-02-26T08:00:00.000Z")
+  assert.equal(periods(90, "Unknown/Zone", now).zone, "UTC")
+  const period = { ...ranges.current, accepted: 0, invited: 0, replied: 0, daily: [] }
+  const mark = { urn: "a", recipient_urn: "b", sender_urn: "s", latest_at: "", needs_reply: false, person: null,
+    conversation_state: "meeting_booked" as const, conversation_state_at: new Date(period.from).toISOString() }
+  assert.equal(meetings([mark, mark, { ...mark, urn: "other", conversation_state_at: new Date(now).toISOString() }], period), 1)
+  assert.equal(meetings([{ ...mark, conversation_state_at: null }], period), undefined)
+})
+
+test("Dashboard reads activity, counts each campaign contact once and opens filtered Leads without writing", async () => {
+  const f = await standaloneApproval()
+  const campaign = { id: "design", name: "Product designers", status: "active" }
+  const first = { contact_id: "a", name: "Robin Doe", title: "Director", company: "Oak", state: "replied",
+    invited_at: "2026-02-01T00:00:00Z", first_replied_at: "2026-02-01T02:30:00Z",
+    linkedin_url: "https://www.linkedin.com/in/robin", workspace_campaign: campaign }
+  const second = { ...first, contact_id: "b", name: "Alex Chen", state: "accepted", linkedin_url: "", workspace_campaign: null,
+    first_replied_at: null, accepted_at: "2026-02-02T00:00:00Z" }
+  const stats = "smore_get_linkedin_outbound_stats"
+  f.tools.push({ name: stats, inputSchema: { type: "object" } })
+  f.responses[stats] = filters => ({ filters, invitations_sent: 123, accepted_connections: 30, people_who_replied: 14,
+    replies_received: 48, invitation_outcomes: { replied: 18 }, daily: [] })
+  f.responses.smore_list_workspace_campaigns = () => ({ items: [campaign] })
+  f.responses.smore_list_linkedin_people = args => args.cursor ? { items: [first, second] } : { items: [first], next_cursor: "more" }
+  await f.mount()
+  try {
+    assert.equal(f.sent(stats).length, 0)
+    f.tree(864)
+    await flush()
+    assert.match(f.words(), /Invited\n123/)
+    assert.match(f.words(), /Replied\n14/)
+    assert.match(f.words(), /Product designers\n1 person\n1\nInvited\n0\nAccepted\n1\nReplied/)
+    assert.equal(f.sent(stats).length, 2)
+    assert.ok(f.sent(stats).every(q => q.mode === "activity" && q.sender_urn === f.sender.member_urn && q.time_zone === f.policy.time_zone))
+    assert.deepEqual(f.sent("smore_list_linkedin_people"), [{ connection_id: "selected", limit: 100 }, { connection_id: "selected", limit: 100, cursor: "more" }])
+    await f.press("period:7")
+    assert.equal(f.sent(stats).length, 4)
+    assert.equal(f.sent("smore_list_linkedin_people").length, 2)
+    await f.press("campaignLeads:design")
+    assert.match(f.words(), /Robin Doe/)
+    assert.doesNotMatch(f.words(), /Alex Chen/)
+    await f.press("person:contact:a")
+    assert.match(f.words(), /First reply/)
+    await f.press("personProfile:a")
+    assert.deepEqual(f.links, ["https://www.linkedin.com/in/robin"])
+    await f.press("person")
+    await f.press("campaignLeads")
+    assert.match(f.words(), /Alex Chen/)
+    await f.press("tab-Accepted")
+    assert.doesNotMatch(f.words(), /Robin Doe/)
+    f.control("search").editor!.SetText("none")
+    assert.match(f.words(), /No matching leads/)
+    await f.press("tab", "Dashboard")
+    assert.equal(f.sent(stats).length, 4)
+    await f.press("period:30")
+    assert.equal(f.sent(stats).length, 4)
+    assert.match(f.words(), /Invited\n123/)
+    f.responses[stats] = filters => ({ filters: { ...filters, sender_urn: "another" }, invitations_sent: 400,
+      accepted_connections: 100, people_who_replied: 71 })
+    await f.press("period:90")
+    assert.match(f.words(), /Couldn’t load activity/)
+    assert.doesNotMatch(f.words(), /400|123/)
+    await f.press("needsReply")
+    assert.match(f.words(), /Sam Lee/)
+    assert.deepEqual(f.dispatched, [])
+    assert.equal(f.sent("smore_submit_linkedin_message").length, 0)
+    assert.equal(f.sent("smore_append_linkedin_campaign").length, 0)
+  } finally { f.dispose() }
+})
+
+test("Campaigns with identical names keep separate totals and account-only invitations", () => {
+  const one = { id: "1", name: "Design" }
+  const two = { ...one, id: "2" }
+  const item = { id: "one", name: "Sam", title: "", company: "", url: "", state: "replied", invited: "sent", accepted: "", replied: "yes" }
+  const rows = campaignRows({ loading: false, campaigns: [one, two], people: [{ ...item, campaign: two }, { ...item, id: "two" }] })
+  assert.deepEqual(rows.map(c => [c.id, c.invited, c.accepted, c.replied]), [["", 1, 0, 1], ["2", 1, 0, 1], ["1", 0, 0, 0]])
+})
+
+test("Enrolled cards do not count as sent invitations or duplicate LinkedIn People", () => {
+  const campaign = { id: "1", name: "Design" }
+  const url = "https://www.linkedin.com/in/sam"
+  const person = { id: "one", name: "Sam", title: "", company: "", url, state: "invited", invited: "sent", accepted: "", replied: "", campaign }
+  const local = { campaign, profile_url: url, state: "enrolled" } as Queue["cards"][number]
+  const [row] = campaignRows({ loading: false, people: [person] }, [local, { ...local, profile_url: url + "2" }])
+  assert.deepEqual([row.people, row.invited, row.outbox], [2, 1, 0])
+})
+
+test("Debug selects a live approval without confirming and attaches only a draft at its source", () => windowTest(async f => {
+  f.route(false)
+  await flush()
+  const comments: ComposerQuoteSpec[] = []
+  Object.assign(f.ctx.GetService("Workspace"), { ReadFileAsync: async (file: string) => ({ text: read(join(checkout, file)) }) })
+  Object.assign(f.ctx.GetService("Composer"), { AttachQuote: (comment: ComposerQuoteSpec) => comments.push(comment) })
+  assert.equal((await stageSam(f)).value.staged, 1)
+  await f.press("tab", "Outreach")
+  await f.press("batch")
+  const staleConfirm = f.control("confirm").onPress!
+  await f.press("debug")
+  await f.press("comment")
+  staleConfirm()
+  await f.press("confirm")
+  assert.match(f.words(), /Confirm approval · gui\/core\/linkedInView.ts:/)
+  const editor = f.control("comment-text").editor!
+  assert.equal(f.tree().find(w => w.key === "add-comment")?.disabled, true)
+  editor.SetText("Make the sender clearer")
+  const staleAdd = f.control("add-comment").onPress!
+  await f.press("add-comment")
+  staleAdd()
+  staleConfirm()
+  assert.equal(comments.length, 1)
+  const line = read(join(checkout, "gui/core/linkedInView.ts")).split("\n").findIndex(s => s.includes("function confirmation(")) + 1
+  const source = "Plugin · smore-linkedin · main · gui/init.ts · Review"
+  assert.deepEqual(comments[0], { label: "Confirm approval", source, focus: true,
+    text: `Make the sender clearer\n${source}\nConfirm approval · gui/core/linkedInView.ts:${line}` })
+  assert.equal(editor.Text(), "")
+  assert.ok(f.control("confirm"))
+  await f.press("cancel")
+  assert.equal(f.dispatched.length, 0)
+  assert.equal(f.queue().cards[0].state, "new")
+}))
+
+test("Debug keeps LinkedIn content out of quotes and ignores obsolete targets after a route change", () => windowTest(async f => {
+  f.route(false)
+  await flush()
+  const quotes: ComposerQuoteSpec[] = []
+  Object.assign(f.ctx.GetService("Composer"), { AttachQuote: (item: ComposerQuoteSpec) => quotes.push(item) })
+  await f.press("tab", "Inbox")
+  const thread = f.tree().find(w => w.label === "Open conversation with Sam Lee")!.key!
+  const calls = f.calls.length
+  await f.press("debug")
+  await f.press("comment")
+  await f.press(thread)
+  assert.match(f.words(), /Conversation row/)
+  f.control("comment-text").editor!.SetText("Move the timestamp")
+  await f.press("add-comment")
+  assert.equal(quotes.length, 1)
+  assert.match(quotes[0].text, /Move the timestamp\nPlugin · smore-linkedin · main · gui\/init.ts · Inbox\nConversation row · gui\/core\/linkedInView.ts · conversation/)
+  for (const secret of [thread, f.workspaceId, f.sender.member_urn, f.lead.name, f.lead.profile_url, "Are you free", f.access]) {
+    assert.ok(!JSON.stringify(quotes).includes(secret))
+  }
+  assert.equal(f.calls.length, calls)
+  await f.press("comment")
+  await f.press("tab", "Settings")
+  assert.match(f.words(), /Navigation tab/)
+  await f.press("cancel-comment")
+  await f.press(thread)
+  f.control("reply:input").editor!.SetText("Private reply")
+  await f.press("comment")
+  assert.equal(f.control("reply:input").editor, undefined)
+  let resolve!: (result: ReadResult) => void
+  Object.assign(f.ctx.GetService("Workspace"), { ReadFileAsync: () => new Promise<ReadResult>(r => { resolve = r }) })
+  await f.press("reply")
+  f.control("comment-text").editor!.SetText("Move this button")
+  const add = f.control("add-comment").onPress!
+  add()
+  f.route(true)
+  resolve({})
+  await flush()
+  f.route(false)
+  add()
+  assert.equal(quotes.length, 1)
+  assert.equal(f.control("reply:input").editor!.Text(), "Private reply")
+  assert.equal(f.dispatched.length, 0)
+  assert.equal(f.links.length, 0)
+}))
+
+test("Debug protects signed-out controls and keeps the comment when the composer is unavailable", () => windowTest(async f => {
+  f.route(false)
+  await f.press("tab", "Settings")
+  await f.press("signOut")
+  const notes: ComposerNoteAttachmentSpec[] = []
+  const links = [...f.links]
+  const composer = f.ctx.GetService("Composer")
+  Object.assign(composer, { Active: () => false, Quotable: () => false, AttachNote: (note: ComposerNoteAttachmentSpec) => {
+    notes.push(note)
+    return "draft"
+  } })
+  await f.press("debug")
+  await f.press("comment")
+  await f.press("signIn")
+  f.control("comment-text").editor!.SetText("Use a shorter label")
+  await f.press("add-comment")
+  assert.match(f.words(), /Open the original chat/)
+  Object.assign(composer, { Active: () => true })
+  await f.press("add-comment")
+  assert.equal(notes.length, 1)
+  assert.match(notes[0].text, /Use a shorter label/)
+  assert.match(notes[0].text, /gui\/core\/fieldGuide.ts · nativeButton$/)
+  assert.deepEqual(f.links, links)
+  assert.equal(f.opened(), 0)
+  assert.ok(f.control("signIn"))
+}))
+
+test("Builder comments pin a spot, replace it with an area or quote the whole live panel", () => windowTest(async f => {
+  f.route(false)
+  await flush()
+  const quotes: ComposerQuoteSpec[] = []
+  Object.assign(f.ctx.GetService("Composer"), { AttachQuote: (item: ComposerQuoteSpec) => quotes.push(item) })
+  await f.press("debug")
+  await f.press("comment")
+  const canvas = f.tree().find(w => w.key === "comment-surface") as unknown as UiCanvasProps
+  const event = (x: number, y: number): UiEvent => ({ kind: "pointer-down", x, y, width: 470, height: 590, inside: true, button: "left" })
+  canvas.onPointerDown!(event(12, 20))
+  canvas.onPointerUp!(event(13, 22))
+  assert.match(f.words(), /\(13, 22\) on 470 × 590 pt/)
+  const editor = f.control("comment-text").editor!
+  editor.SetText("Change this area")
+  canvas.onPointerDown!(event(200, 170))
+  canvas.onPointerUp!(event(20, 40))
+  assert.ok(f.tree().some(w => w.key === "comment-pin"))
+  await f.press("add-comment")
+  assert.match(quotes[0].text, /Change this area\nPlugin · smore-linkedin .*Dashboard\n.*\(20, 40\) to \(200, 170\) on 470 × 590 pt/)
+  await f.press("comment")
+  f.control("comment-text").editor!.SetText("Change the whole view")
+  await f.press("add-comment")
+  assert.equal(quotes.length, 2)
+  assert.match(quotes[1].text, /Change the whole view\nPlugin · smore-linkedin .*Dashboard\ngui\/core\/linkedInView.ts · dashboard$/)
+  await f.press("debug")
+  assert.ok(!f.tree().some(w => w.key === "comment"))
+  assert.deepEqual(f.dispatched, [])
+}))
+
+test("An inbound reply alone cannot qualify a lead", () => {
+  const person = { id: "1", name: "Sam", title: "", company: "", url: "", state: "replied", invited: "sent", accepted: "", replied: "received" }
+  assert.equal(personStatus(person), "Working")
+  assert.equal(personStatus({ ...person, state: "stopped" }), "Unqualified")
+  assert.equal(personStatus(person, "Qualified"), "Qualified")
+})
+
+test("Contact status persists after reload without inventing a LinkedIn reply", () => windowTest(async f => {
+  f.responses.smore_list_linkedin_people = () => ({ items: [{ contact_id: "sam", name: "Sam Jones", state: "accepted",
+    linkedin_url: "https://www.linkedin.com/in/sam", accepted_at: "2026-01-01T00:00:00Z" }] })
+  await f.press("tab", "Leads")
+  await f.press("overview")
+  await f.press("person:contact:sam")
+  await f.press("crm:contact:sam:Qualified")
+  assert.deepEqual(f.queue().statuses, [{ contact: "sam", member: f.sender.member_urn, connection: f.sender.connection_id, status: "Qualified" }])
+  f.peer().disconnect()
+  assert.ok((await f.turn()).ok)
+  await f.press("tab", "Leads")
+  await f.press("tab-Qualified")
+  assert.match(f.words(), /Sam Jones/)
+  await f.press("tab-Replied")
+  assert.doesNotMatch(f.words(), /Sam Jones/)
+  assert.deepEqual(f.dispatched, [])
+}))
+
+for (const count of [0, 1, 2]) test(`A local campaign with ${count} workspace matches binds only the approved destination`, () => windowTest(async f => {
+  assert.equal((await stageSam(f)).value.staged, 1)
+  const id = f.queue().cards[0].row_id
+  await f.press("tab", "Outreach")
+  await f.press(`showLead:${id}`)
+  Object.assign(f.ctx.GetService("Dialog"), { PromptAsync: async () => "Design" })
+  await f.press(`localCampaign:${id}`)
+  assert.equal(f.queue().cards[0].pendingCampaign, "Design")
+  f.responses.smore_list_workspace_campaigns = () => ({ items: Array.from({ length: count }, (_, i) =>
+    ({ id: `campaign-${i}`, name: "Design", status: "active" })) })
+  await f.press(`enroll:${id}`)
+  assert.equal(f.dispatched.length, 0)
+  if (count > 1) {
+    assert.match(f.words(), /Several campaigns have this name/)
+    assert.ok(!f.tree().some(w => w.key === "confirm"))
+    return
+  }
+  assert.match(f.words(), count ? /Workspace campaign: Design · campaign-0/ : /Local campaign: Design\nAccount campaign only/)
+  await f.press("cancel")
+  assert.equal(f.queue().cards[0].pendingCampaign, "Design")
+  await f.press(`enroll:${id}`)
+  await f.press("confirm")
+  const persisted = f.dispatched[0]
+  assert.ok(persisted, f.words())
+  assert.ok(validFile(persisted, "queue", citedSignal))
+  assert.equal(persisted.cards[0].pendingCampaign, undefined)
+  assert.equal(persisted.cards[0].campaign?.id, count ? "campaign-0" : undefined)
+  assert.equal(persisted.enrollments[0].request.workspace_campaign_id, count ? "campaign-0" : undefined)
+  assert.equal(f.sent("smore_append_linkedin_campaign").length, 1)
+}))
+
+test("Dashboard opens first and Inbox searches locally and shows the list beside the thread only when wide", () => windowTest(async f => {
+  assert.equal(f.control("tab-Dashboard").selected, true)
+  assert.deepEqual(f.tree().find(w => w.key === "navigation")!.children!.filter(w => w.label).map(w => w.label),
+    ["Dashboard", "Leads", "Lists", "Outbox (0)", "Inbox (1)", "Settings"])
+  await f.press("tab", "Inbox")
+  assert.equal(f.control("tab-Inbox").selected, true)
   assert.equal(f.control("tab-Needs reply").selected, true)
   const counts = () => f.tree().find(w => w.key === "inboxFilter")!.children!.map(w => w.label)
   assert.deepEqual(counts(), ["Needs reply (1)", "Waiting on them (0)", "Meeting booked (0)", "All (1)"])
@@ -5333,7 +5632,9 @@ test("Camp sign-out while reviewing a reply clears the panel, approval, badge an
   assert.equal(f.opened(), 1)
   f.route(true)
   await flush()
-  assert.ok(f.words().includes("Open Camp account"))
+  assert.ok(f.words().includes("Choose your S’more account in Camp"))
+  assert.equal(f.control("signIn").label, "Sign in")
+  assert.ok(!f.tree().some(node => node.key === "limited"))
   assert.equal(f.calls.length, before)
   assert.deepEqual(f.dispatched, [])
 }))

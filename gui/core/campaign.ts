@@ -59,7 +59,7 @@ export async function createCampaign(api: API, name: string, key: string, verify
   verify()
   if (!result || typeof result.id !== "string" || !result.id.trim() || result.name !== name ||
       result.status !== "active" || result.type !== "lead_list") {
-    throw new Error("Couldn’t confirm the new campaign. Refresh Lead lists before trying again.")
+    throw new Error("Couldn’t confirm the new campaign. Refresh Lists before trying again.")
   }
   return { id: result.id, name }
 }
