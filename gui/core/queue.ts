@@ -250,6 +250,23 @@ export type Settle = (edit: Edit) => Promise<void>
 
 type LocalWrite = (q: Queue, verify?: () => void, merge?: (latest: Queue) => Queue) => ReturnType<SaveQueue>
 
+function copyQueue(queue: Queue): Queue {
+  const { cards, ...other } = queue
+  const copy: Queue = JSON.parse(JSON.stringify(other))
+  copy.cards = cards.map(card => {
+    const next = { ...card }
+    if (card.list) next.list = { ...card.list }
+    if (card.campaign) next.campaign = { ...card.campaign }
+    return next
+  })
+  return copy
+}
+
+function settlementSnapshot(queue: Queue) {
+  return JSON.stringify({ replies: queue.replies, activations: queue.activations, enrollments: queue.enrollments,
+    cards: queue.cards.filter(c => c.state === "checking") })
+}
+
 function deferredEdits(before: Queue, after: Queue) {
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
   const edits: Edit[] = []
@@ -328,27 +345,27 @@ export function LocalQueues() {
     async function load() {
       await saving.get(key)
       const value = await read()
-      version = JSON.stringify(value)
+      version = settlementSnapshot(value)
       const edits = pending.get(key)
       if (!edits) return value
       const merge = (latest: Queue) => {
         for (const edit of edits) edit(latest)
         return latest
       }
-      const next = merge(JSON.parse(version))
-      if (JSON.stringify(next) !== version) await save(next, undefined, merge)
+      const next = merge(copyQueue(value))
+      if (settlementSnapshot(next) !== version) await save(next, undefined, merge)
       if (current() && pending.get(key) === edits) pending.delete(key)
       return next
     }
     async function save(q: Queue, verify?: () => void, merge?: (latest: Queue) => Queue) {
-      const expected = JSON.stringify(q)
+      const expected = settlementSnapshot(q)
       let attempted = false
       try {
         await write(q, () => { verify?.(); attempted = true }, merge)
       } catch (error) {
         if (!attempted) throw error
         if (current()) {
-          try { if (JSON.stringify(await read()) !== expected) throw error }
+          try { if (JSON.stringify(await read()) !== JSON.stringify(q)) throw error }
           catch (failure) { if (current()) throw failure }
         }
         version = expected
@@ -368,8 +385,8 @@ export function LocalQueues() {
           }
           catch (error) { failure = error }
         }
-        version = JSON.stringify(q)
-        const edits = deferredEdits(JSON.parse(before), JSON.parse(version))
+        version = settlementSnapshot(q)
+        const edits = deferredEdits(JSON.parse(before), q)
         if (edits.length) pending.set(key, [...(pending.get(key) ?? []), ...edits])
         if (failure && current()) throw failure
       })
@@ -395,7 +412,7 @@ export function QueueStore(write: SaveQueue, current: () => boolean, changed: ()
     const result = writing.then(async () => {
       ready(!!reserved)
       verify?.()
-      const copy: Queue = JSON.parse(JSON.stringify(queue))
+      const copy = copyQueue(queue)
       edit(copy)
       let outcome
       try {

@@ -91,11 +91,12 @@ export function Folder<F extends object>(disk: Disk, plugin: string, session: st
     return `.opencode/${plugin}-${kind}.json`
   }
   const versions = new Map<keyof F, string>()
+  const prefix = `{"version":1,"sessions":{${JSON.stringify(session)}:`
   function check() {
     if (!current()) throw new Error("Session changed")
   }
 
-  async function snapshot(kind: keyof F) {
+  async function snapshot(kind: keyof F, known?: string) {
     check()
     const file = path(kind)
     const stat = await disk.StatAsync(file)
@@ -105,6 +106,10 @@ export function Folder<F extends object>(disk: Disk, plugin: string, session: st
     const result = await disk.ReadFileAsync(file)
     check()
     if (result.error || !result.text) throw new Error("Couldn’t read drafts")
+    if (known && result.text.length === prefix.length + known.length + 2 && result.text.startsWith(prefix) &&
+        result.text.startsWith(known, prefix.length) && result.text.endsWith("}}")) {
+      return { sessions: {} as Record<string, unknown>, version: known }
+    }
     const data = JSON.parse(result.text)
     if (data?.version !== 1 || !data.sessions || typeof data.sessions !== "object" || Array.isArray(data.sessions)) {
       throw new Error("Unknown file format")
@@ -126,7 +131,7 @@ export function Folder<F extends object>(disk: Disk, plugin: string, session: st
   function write<K extends keyof F>(kind: K, value: F[K], verify?: () => void, merge?: (latest: F[K]) => F[K]) {
     const version = JSON.stringify(value)
     async function commit() {
-      const file = await snapshot(kind)
+      const file = await snapshot(kind, versions.get(kind))
       if (file.version !== versions.get(kind)) throw new Error("Saved drafts changed. Reload before continuing.")
       const data = merge ? merge(JSON.parse(file.version || version)) : JSON.parse(version)
       if (!validate(data, kind)) throw new Error("Invalid saved data")
@@ -135,7 +140,8 @@ export function Folder<F extends object>(disk: Disk, plugin: string, session: st
       verify?.()
       const expected = merge ? JSON.stringify(data) : version
       try {
-        const saved = await disk.WriteFileAsync(path(kind), JSON.stringify({ version: 1, sessions: file.sessions }), { createDirs: true })
+        const contents = Object.keys(file.sessions).length === 1 ? prefix + expected + "}}" : JSON.stringify({ version: 1, sessions: file.sessions })
+        const saved = await disk.WriteFileAsync(path(kind), contents, { createDirs: true })
         if (!saved.ok) throw new Error("Couldn’t save changes")
       } catch (error) {
         if (kind !== "settings" || (await snapshot(kind)).version !== expected) throw error

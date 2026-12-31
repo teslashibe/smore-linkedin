@@ -16,8 +16,14 @@ export type Directory = { people?: Person[]; campaigns?: CampaignChoice[]; loadi
 export function cardCampaign(c: Card, campaigns?: readonly CampaignChoice[]): CampaignChoice | undefined {
   if (c.campaign) return c.campaign
   if (c.pendingCampaign) {
-    const matches = campaigns?.filter(item => item.name === c.pendingCampaign)
-    return matches?.length === 1 ? matches[0] : { id: `local:${c.pendingCampaign}`, name: c.pendingCampaign }
+    const name = c.pendingCampaign
+    let match: CampaignChoice | undefined
+    for (const campaign of campaigns ?? []) {
+      if (campaign.name !== name) continue
+      if (match) return { id: `local:${name}`, name }
+      match = campaign
+    }
+    return match ?? { id: `local:${name}`, name }
   }
   if (c.list && !c.key) return { id: `list:${c.list.id}`, name: c.list.name }
 }
@@ -143,6 +149,5 @@ export function campaignRows(directory: Directory, cards: readonly Card[] = [], 
     }
     if (card.state === "new" && card.crm !== "Unqualified") row.outbox++
   }
-  return [...byId.values()].sort((a, b) => Number(Boolean(b.outbox)) - Number(Boolean(a.outbox)) ||
-    b.invited - a.invited || b.outbox - a.outbox || b.people - a.people || a.name.localeCompare(b.name))
+  return [...byId.values()].sort((a, b) => b.outbox - a.outbox || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
 }

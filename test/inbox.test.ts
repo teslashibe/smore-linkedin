@@ -105,12 +105,15 @@ test("private cache separates workspaces and members, expires incremental reads 
 })
 
 test("private dashboard cache separates senders, expires saved activity and accepts valid saved totals", async () => {
-  let stored = ""
-  const app = { async ReadDataFileAsync() { return stored || null },
-    async WriteDataFileAsync(_: string, value: string | Uint8Array) { stored = String(value); return { ok: true } } }
+  const stored = new Map<string, string>()
+  const app = { async ReadDataFileAsync(name: string) { return stored.get(name) ?? null },
+    async WriteDataFileAsync(name: string, value: string | Uint8Array) { stored.set(name, String(value)); return { ok: true } },
+    async ListDataDirAsync() { return [...stored.keys()].map(name => ({ name, path: name, isDir: false, size: 0, modified: 0 })) },
+    async DeleteDataFileAsync(name: string) { return stored.delete(name) } }
   let busy = false
   const lock = { Get: () => busy, Set(value: boolean) { busy = value } } as StoreValue<boolean>
-  const cache = (scope = "one", member = sender.member_urn) => DashboardCache(app, lock, scope, sender.connection_id, member)
+  let id = 0
+  const cache = (scope = "one", member = sender.member_urn) => DashboardCache(app, lock, scope, sender.connection_id, member, () => `page-${++id}`)
   const now = Date.now()
   const saved = (period: 7 | 30 | 90 = 30) => ({ period, zone: "Europe/London", loaded: true,
     current: { from: now - period * 86400000, to: now, invited: 12, accepted: 4, replied: 2, daily: Array(period).fill(0).map((_, i) => i ? 0 : 12) },
@@ -131,9 +134,10 @@ test("private dashboard cache separates senders, expires saved activity and acce
   assert.equal(restored?.overviews[7], undefined)
   assert.equal(await cache("two").load(), undefined)
   assert.equal(await cache("one", "other").load(), undefined)
-  stored = JSON.stringify(JSON.parse(stored).map((row: { at: number }) => ({ ...row, at: row.at - 8 * 24 * 3600000 })))
+  const index = "dashboard-v1.json"
+  stored.set(index, JSON.stringify(JSON.parse(stored.get(index)!).map((row: { at: number }) => ({ ...row, at: row.at - 8 * 24 * 3600000 }))))
   assert.equal(await cache().load(), undefined)
-  stored = "broken"
+  stored.set(index, "broken")
   assert.equal(await cache().load(), undefined)
 })
 

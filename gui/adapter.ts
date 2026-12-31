@@ -82,6 +82,8 @@ function timestamp(value: unknown): value is string {
 
 export function profile(value: unknown, stored = false) {
   if (!text(value) || /[\s\\\u0000-\u001f]/.test(value)) return ""
+  const simple = /^https:\/\/(?:www\.)?linkedin\.com\/in\/([a-zA-Z0-9_-]{1,128})\/*$/.exec(value)
+  if (simple) return simple[1].toLowerCase()
   const address = stored ? value.split("#")[0].replace(/^(?:(?:https?:)?\/\/)?(?:(?:www|[a-z]{2})\.)?linkedin\.com\//i,
     "https://linkedin.com/") : value
   const match = /^https:\/\/(?:www\.)?linkedin\.com\/(in)\/([^/?#]+)\/*(?:\?[^#]*)?$/i.exec(address)

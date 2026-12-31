@@ -111,6 +111,8 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   type Connection = SenderChoice & { since: number }
   let connections = new Map<string, Connection | undefined>()
   let overviews = new Map<Period, Overview>()
+  const savedPeriods = new Set<Period>()
+  let ranked: { value: Files["queue"]; connection?: string; member?: string; fresh: number } | undefined
   let writing = false
   let disposed = false
   const queue = QueueStore(local?.save ?? (async (q, verify) => {
@@ -121,11 +123,14 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     if (!current() || disposed) return
     const sender = state.sender
     const id = sender?.connection_id
-    state.cards = rank(queue.value.cards.filter(row => row.connection_id === id && (!row.list || row.list.member === sender?.member_urn)))
-    state.contactCrm = Object.fromEntries((queue.value.statuses ?? [])
-      .filter(row => row.connection === id && row.member === sender?.member_urn).map(row => [row.contact, row.status]))
-    state.localCampaigns = [...new Set(state.cards.flatMap(c => c.pendingCampaign ? [c.pendingCampaign] : []))]
-      .map(name => ({ id: `local:${name}`, name }))
+    if (ranked?.value !== queue.value || ranked.connection !== id || ranked.member !== sender?.member_urn) {
+      state.cards = rank(queue.value.cards.filter(row => row.connection_id === id && (!row.list || row.list.member === sender?.member_urn)))
+      state.contactCrm = Object.fromEntries((queue.value.statuses ?? [])
+        .filter(row => row.connection === id && row.member === sender?.member_urn).map(row => [row.contact, row.status]))
+      state.localCampaigns = [...new Set(state.cards.flatMap(c => c.pendingCampaign ? [c.pendingCampaign] : []))]
+        .map(name => ({ id: `local:${name}`, name }))
+      ranked = { value: queue.value, connection: id, member: sender?.member_urn, fresh: state.cards.filter(c => c.state === "new").length }
+    }
     state.activations = sender ? queue.value.activations.filter(a => a.state === "new" ?
       sameSender(a.review.sender, sender) && !queue.locks?.sequence(sender.member_urn, a.revision) &&
       !activationBlocked(queue.value, a, temporaryRefusal) :
@@ -134,7 +139,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     state.earlierReply = !!(sender && state.thread && queue.locks?.reply(sender.member_urn, state.thread.conversation_urn, state.thread.newest_urn))
     state.blocked = id && state.thread && !state.pending ?
       blockedReply(queue.value, id, state.thread.conversation_urn, state.thread.newest_urn, sender.member_urn) : undefined
-    state.badge = ready() ? state.cards.filter(c => c.state === "new").length + inboxCounts(state.conversations)["Needs reply"] : 0
+    state.badge = ready() ? ranked.fresh + inboxCounts(state.conversations)["Needs reply"] : 0
     refresh()
   }
   const visible = () => ready() && !disposed && layout.PanelState("main") === "visible"
@@ -151,7 +156,6 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     debug.clear()
     signIn.close()
     version++
-    if (state.directory?.loading && !state.directory.people) state.directory = undefined
     state.review?.decide(false)
     state.authorizingCampaign?.cancel()
     voice.cancel()
@@ -289,9 +293,10 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       state.search.SetText("")
       state.leadSearch?.SetText("")
       state.selectedList = state.selectedLead = state.listFilter = undefined
-      state.personId = state.personFilter = state.campaignFilter = state.peopleLimit = undefined
+      state.personId = state.personFilter = state.campaignFilter = undefined
       state.overview = state.directory = undefined
       overviews = new Map()
+      savedPeriods.clear()
       state.inboxLoaded = false
       state.inboxFilter = "Needs reply"
       state.conversations = []
@@ -303,8 +308,9 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       dashboardLoading = undefined
       cache = standalone && chosen && !auth.readOnly ? InboxCache(app, ctx.GetService("Store").Memory("inbox-saving", false),
         key, chosen.connection_id, chosen.member_urn) : undefined
-      dashboardCache = chosen ? DashboardCache(app, ctx.GetService("Store").Memory("dashboard-saving", false),
-        key, chosen.connection_id, chosen.member_urn) : undefined
+      dashboardCache = standalone && chosen && !auth.readOnly && !auth.limited ?
+        DashboardCache(app, ctx.GetService("Store").Memory("dashboard-saving", false),
+          key, chosen.connection_id, chosen.member_urn, () => system.RandomId()) : undefined
       state.policy = undefined
     }
     state.sender = chosen
@@ -352,145 +358,132 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     const latest = await readPolicy(sender)
     if (state.sender === sender && before === senderRevision) state.policy = latest
   }
-  async function listSettings() {
+  async function listSettings(refreshing = false) {
     const sender = state.sender
     if (!sender) return
     const verify = guardSender(sender)
+    if (!refreshing) await hydrateDashboard()
+    if (!ready() || sender !== state.sender) return
+    const loading = state.directory?.loading
     const [account, campaigns, defaults] = await Promise.allSettled([
-      accountFor(api, sender), workspaceCampaigns(api),
-      api.call<Panel["defaults"]>("smore_get_linkedin_automation_defaults", {}),
+      refreshing || !state.account && !loading ? accountFor(api, sender) : undefined,
+      refreshing || !state.campaigns && !loading ? workspaceCampaigns(api) : undefined,
+      refreshing || !state.defaults ? api.call<Panel["defaults"]>("smore_get_linkedin_automation_defaults", {}) : undefined,
     ])
     verify()
     if (sender !== state.sender) return
-    state.account = account.status === "fulfilled" ? account.value : undefined
-    state.campaigns = campaigns.status === "fulfilled" ? campaigns.value : undefined
-    if (state.directory) state.directory.campaigns = state.campaigns
+    if (account.status === "fulfilled" && account.value) state.account = account.value
+    if (campaigns.status === "fulfilled" && campaigns.value) {
+      state.campaigns = campaigns.value
+      if (state.directory) state.directory.campaigns = state.campaigns
+    }
     const config = defaults.status === "fulfilled" ? defaults.value : undefined
-    state.defaults = Array.isArray(config?.steps) && config.steps.every(text) ? config : undefined
+    if (Array.isArray(config?.steps) && config.steps.every(text)) state.defaults = config
   }
-  function loadOverview(refreshing = false) {
+  function hydrateDashboard() {
+    if (dashboardLoading || dashboardHydrated) return dashboardLoading
+    dashboardHydrated = true
+    const cache = dashboardCache
+    if (!cache) return
+    const revision = senderRevision
+    const active = () => ready() && !disposed && cache === dashboardCache && revision === senderRevision
+    const loading = cache.load(active).then(saved => {
+      if (!active() || !saved) return
+      if (saved.directory && state.tools.has("smore_list_linkedin_people") && state.tools.has("smore_list_workspace_campaigns")) {
+        state.directory = { people: saved.directory.people, campaigns: saved.directory.campaigns, loading: false }
+        state.campaigns = saved.directory.campaigns
+        state.cachedDirectory = true
+      }
+      if (saved.account && state.tools.has("smore_list_linkedin_account_campaigns")) {
+        state.account = saved.account.value
+        state.cachedDirectory = true
+      }
+      if (state.tools.has("smore_get_linkedin_outbound_stats")) {
+        for (const period of [7, 30, 90] as Period[]) {
+          const entry = saved.overviews[period]
+          if (!entry) continue
+          overviews.set(period, entry.value)
+          savedPeriods.add(period)
+        }
+      }
+      state.overview = overviews.get(state.period ?? 30)
+      state.cachedOverview = savedPeriods.has(state.period ?? 30)
+      redraw()
+    }).catch(() => {}).finally(() => {
+      if (dashboardLoading === loading) dashboardLoading = undefined
+    })
+    dashboardLoading = loading
+    return loading
+  }
+  async function loadOverview(refreshing = false) {
     const sender = state.sender
     if (!sender || !visible() || !connected(sender) || (state.tab !== "Dashboard" && state.tab !== "Leads")) return
     const revision = senderRevision
     const active = () => ready() && !disposed && revision === senderRevision && !!connected(sender)
-    if (dashboardLoading) {
-      if (refreshing) void dashboardLoading.then(() => { if (active()) loadOverview(true) })
-      return
-    }
-    if (!refreshing && !dashboardHydrated) {
-      dashboardHydrated = true
-      const cache = dashboardCache
-      if (cache) {
-        dashboardLoading = cache.load().then(saved => {
-          if (!active() || cache !== dashboardCache || !saved) return
-          if (saved.directory) {
-            state.directory = { people: saved.directory.people, campaigns: saved.directory.campaigns, loading: false }
-            state.campaigns = saved.directory.campaigns
-            state.cachedDirectory = true
-          }
-          if (saved.account) {
-            state.account = saved.account.value
-            state.cachedDirectory = true
-          }
-          for (const period of [7, 30, 90] as Period[]) {
-            const entry = saved.overviews[period]
-            if (entry) overviews.set(period, entry.value)
-          }
-          const first = overviews.get(state.period ?? 30)
-          if (first) {
-            state.overview = first
-            state.cachedOverview = true
-          }
-          redraw()
-        }).catch(() => {}).finally(() => {
-          dashboardLoading = undefined
-          if (active() && cache === dashboardCache) loadOverview()
-        })
-        return
-      }
-    }
-    if (!state.directory || refreshing) {
-      const directory: Directory = { people: state.directory?.people, campaigns: state.directory?.campaigns ?? state.campaigns, loading: true }
+    const loading = hydrateDashboard()
+    if (loading) await loading
+    if (!active() || !visible() || (state.tab !== "Dashboard" && state.tab !== "Leads")) return
+    if (!state.directory || refreshing && !state.directory.loading) {
+      const previous = state.directory
+      const directory: Directory = { people: previous?.people, campaigns: previous?.campaigns ?? state.campaigns, loading: true }
       state.directory = directory
-      const fresh = { account: false, campaigns: false, people: false }
-      const readyDirectory = () => {
-        if (fresh.account && fresh.campaigns && fresh.people && state.directory === directory) {
-          state.cachedDirectory = false
-          redraw()
-        }
-      }
-      const saveDirectory = () => {
-        if (directory.people && directory.campaigns && active()) void dashboardCache?.directory({ people: directory.people, campaigns: directory.campaigns }, active)
-      }
+      const valid = () => active() && state.directory === directory
       const verify = () => {
-        if (!active() || state.directory !== directory) throw new Refusal("connection_required")
+        if (!valid()) throw new Refusal("connection_required")
       }
-      void Promise.allSettled([accountFor(api, sender), workspaceCampaigns(api)]).then(([account, campaigns]) => {
-        if (!active() || state.directory !== directory) return
-        if (account.status === "fulfilled") {
-          state.account = account.value
-          fresh.account = true
-          void dashboardCache?.account(account.value, active)
-        }
-        if (campaigns.status === "fulfilled") {
-          state.campaigns = campaigns.value
-          directory.campaigns = campaigns.value
-          fresh.campaigns = true
-          saveDirectory()
-          readyDirectory()
-        }
-        redraw()
-      })
-      void senderPeople(api, sender, verify).then(rows => {
-        if (active() && state.directory === directory) {
-          directory.people = rows
-          fresh.people = true
-          saveDirectory()
-          readyDirectory()
-        }
-      }, () => {}).finally(() => {
-        if (active() && state.directory === directory) {
-          directory.loading = false
+      const account = !refreshing && state.account ? Promise.resolve(state.account) : accountFor(api, sender).then(value => {
+        if (valid()) {
+          state.account = value
+          void dashboardCache?.account(value, valid)
           redraw()
         }
+        return value
+      })
+      const campaigns = !refreshing && state.campaigns ? Promise.resolve(state.campaigns) : workspaceCampaigns(api).then(value => {
+        if (valid() && !previous?.people) {
+          state.campaigns = directory.campaigns = value
+          redraw()
+        }
+        return value
+      })
+      void Promise.allSettled([account, campaigns, senderPeople(api, sender, verify)]).then(([status, choices, contacts]) => {
+        if (!valid()) return
+        directory.loading = false
+        if (contacts.status === "fulfilled" && choices.status === "fulfilled") {
+          state.campaigns = directory.campaigns = choices.value
+          directory.people = contacts.value
+          state.cachedDirectory = status.status === "rejected" && !!state.account
+          void dashboardCache?.directory({ people: contacts.value, campaigns: choices.value }, valid)
+        } else if (previous?.people) state.cachedDirectory = true
+        else if (contacts.status === "fulfilled") directory.people = contacts.value
+        redraw()
       })
     }
     if (state.tab === "Dashboard") {
       const period = state.period ?? 30
-      const cached = !refreshing ? overviews.get(period) : undefined
-      if (cached) {
-        if (state.overview !== cached) state.overview = cached
+      const previous = overviews.get(period)
+      state.cachedOverview = savedPeriods.has(period)
+      if (previous && (!refreshing || !previous.loaded)) {
+        state.overview = previous
         return
       }
-      if (!refreshing && state.overview?.period === period && !state.overview.loaded) return
       const pending: Overview = { period, zone: state.policy?.time_zone || "UTC",
-        ...(refreshing && state.overview?.period === period ? { current: state.overview.current, prior: state.overview.prior, loaded: state.overview.loaded } : {}) }
+        current: previous?.current, prior: previous?.prior }
+      overviews.set(period, pending)
       state.overview = pending
-      void overview(api, sender.member_urn, period, pending.zone).then(result => {
-        if (!active() || state.overview !== pending) return
-        const next: Overview = { ...result, loaded: true }
-        if (result.current) {
-          overviews.set(period, next)
+      void overview(api, sender.member_urn, period, pending.zone).catch(() => undefined).then(result => {
+        if (!active() || overviews.get(period) !== pending) return
+        const next: Overview = result?.current ? { ...result, loaded: true } : previous ?? { period, zone: pending.zone, loaded: true }
+        overviews.set(period, next)
+        if (result?.current) {
+          savedPeriods.delete(period)
           void dashboardCache?.overview(period, next, active)
-          state.cachedOverview = false
-        } else {
-          overviews.delete(period)
-          state.cachedOverview = false
+        } else if (previous?.current) savedPeriods.add(period)
+        if (period === (state.period ?? 30)) {
+          state.overview = next
+          state.cachedOverview = savedPeriods.has(period)
+          redraw()
         }
-        state.overview = next
-        redraw()
-      }).catch(() => {
-        if (!active() || state.overview !== pending) return
-        if (pending.current) {
-          const retained = { period, zone: pending.zone, current: pending.current, prior: pending.prior, loaded: true }
-          overviews.set(period, retained)
-          state.overview = retained
-          state.cachedOverview = true
-        } else {
-          overviews.delete(period)
-          state.overview = { period, zone: pending.zone, loaded: true }
-        }
-        redraw()
       })
     }
   }
@@ -600,7 +593,6 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     if (!ready() || writing || previous !== state.sender || accounts.listing !== latestListing) return
     choose(accounts)
     await refreshSender(previous?.member_urn === accounts.chosen?.member_urn ? before : inboxVersion)
-    if (previous && ready() && state.tab === "Dashboard") loadOverview(true)
   }
   const tick = Tick(api, { async discover() {
     if (!debug.active() && !state.review && !state.recording && !writing) await synchronize()
@@ -737,8 +729,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       state.search.SetText("")
       return perform("thread", conversationKey(rows[0]))
     }
-    if (action === "personFilter") { state.personFilter = id; state.personId = state.peopleLimit = undefined; return }
-    if (action === "morePeople") { state.peopleLimit = (state.peopleLimit ?? 50) + 50; return }
+    if (action === "personFilter") { state.personFilter = id; state.personId = undefined; return }
     if (action === "needsReply") {
       state.search.SetText("")
       state.inboxFilter = "Needs reply"
@@ -750,7 +741,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       if (id !== undefined && !campaign) throw new Refusal("activity_conflict")
       await perform("tab", "Leads")
       state.campaignFilter = campaign && { id: campaign.id, name: campaign.name }
-      state.personFilter = state.personId = state.peopleLimit = undefined
+      state.personFilter = state.personId = undefined
       state.leadSearch?.SetText("")
       return
     }
@@ -835,7 +826,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       clearSelection()
       state.tab = targetTab
       state.selectedLead = state.selectedList = state.listFilter = undefined
-      state.personId = state.personFilter = state.campaignFilter = state.peopleLimit = undefined
+      state.personId = state.personFilter = state.campaignFilter = undefined
       state.leadSearch?.SetText("")
       state.listId = undefined
       if (targetTab === "Lists") await listSettings()
@@ -878,7 +869,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
     if (action === "tick") return disk ? tick.now() : synchronize()
     if (!queue.available) throw new Refusal("invalid_response")
-    if (action === "refreshLists") return Promise.all([listSettings(), policy()]).then(() => {})
+    if (action === "refreshLists") return Promise.all([listSettings(true), policy()]).then(() => {})
     if (action === "list") {
       state.campaignFilter = state.personFilter = undefined
       if (id && !state.cards.some(c => listKey(c) === id)) throw new Refusal("activity_conflict")
@@ -1158,7 +1149,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
     }
   }
   const quiet = new Set<Action>(["tab", "filter", "listFilter", "personFilter", "inboxFilter", "showLead", "showList",
-    "person", "morePeople", "defaults", "back", "needsReply", "campaignLeads", "period"])
+    "person", "defaults", "back", "needsReply", "campaignLeads", "period"])
   async function act(action: Action, id?: string) {
     if (!current() || disposed) return
     if (action === "open") return layout.OpenPanel("main")
@@ -1171,7 +1162,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       redraw()
     }
     try { await perform(action, id) } catch (e) { problem(e) }
-    finally { state.busy = false; redraw() }
+    finally { if (spin) state.busy = false; redraw() }
   }
   state.reply.KeyPressed.Connect(key => {
     if (key === "Escape") voice.cancel()
@@ -1179,7 +1170,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   })
   state.leadSearch?.Changed.Connect(() => {
     state.selectedLead = state.selectedList = undefined
-    state.personId = state.peopleLimit = undefined
+    state.personId = undefined
     if (!disposed && current()) refresh()
   })
   for (const editor of [state.note, state.after, state.reply, state.search]) editor.Changed.Connect(() => { if (!disposed && current()) refresh() })
