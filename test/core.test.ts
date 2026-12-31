@@ -121,6 +121,87 @@ test("workspace storage serializes writes, preserves other sessions and refuses 
   assert.throws(() => Ledger(disk, "../another", "session", () => true))
 })
 
+test("A single-session write captures its input before waiting and checks the exact saved version", async () => {
+  const session = JSON.stringify(["workspace", "/project/東京", "chat"])
+  let text = ""
+  const disk = {
+    async StatAsync() { return { exists: !!text, isDir: false, size: text.length, modified: 0 } },
+    async ReadFileAsync() { return { text } },
+    async WriteFileAsync(_path: string, value: string | Uint8Array) { text = String(value); return { ok: true } },
+  }
+  const store = Folder<{ queue: string[] }>(disk, "smore-linkedin", session, () => true, Array.isArray)
+  await store.read("queue", [])
+  const first = ["One", "Two"]
+  const pending = store.write("queue", first)
+  first.push("Late change")
+  await pending
+  assert.deepEqual(JSON.parse(text).sessions[session], ["One", "Two"])
+  await store.write("queue", ["Ignored"], undefined, saved => saved.concat("Three"))
+  assert.deepEqual(JSON.parse(text).sessions[session], ["One", "Two", "Three"])
+  text = text.replace("Three", "Other")
+  await assert.rejects(store.write("queue", ["Replace"]), /Saved drafts changed/)
+  assert.deepEqual(JSON.parse(text).sessions[session], ["One", "Two", "Other"])
+})
+
+test("Saving the middle session preserves both neighbours and detects same-length edits in any position", async () => {
+  const session = JSON.stringify(["workspace", "/drafts/東京", "chat \"two\""])
+  const neighbours = { first: ["one"], [session]: ["two"], last: ["three"] }
+  let text = JSON.stringify({ version: 1, sessions: neighbours })
+  const disk = {
+    async StatAsync() { return { exists: true, isDir: false, size: text.length, modified: 0 } },
+    async ReadFileAsync() { return { text } },
+    async WriteFileAsync(_path: string, value: string | Uint8Array) { text = String(value); return { ok: true } },
+  }
+  const store = Folder<{ queue: string[] }>(disk, "smore-linkedin", session, () => true, Array.isArray)
+  assert.deepEqual(await store.read("queue", []), ["two"])
+  await store.write("queue", ["new"])
+  assert.deepEqual(JSON.parse(text).sessions, { ...neighbours, [session]: ["new"] })
+  text = text.replace('["one"]', '["ONE"]')
+  await store.write("queue", ["two"])
+  text = text.replace('["three"]', '["THREE"]')
+  await store.write("queue", [], undefined, latest => latest.concat("four"))
+  assert.deepEqual(JSON.parse(text).sessions, { first: ["ONE"], [session]: ["two", "four"], last: ["THREE"] })
+  text = text.replace('["two"', '["TWO"')
+  const changed = text
+  await assert.rejects(store.write("queue", ["wrong"]), /Saved drafts changed/)
+  assert.equal(text, changed)
+})
+
+test("A large queue snapshots nested fields before an asynchronous save and detects later edits across the file", async () => {
+  const cards = Array.from({ length: 513 }, (_, i) => ({
+    id: `lead-${i}`, title: `李 ${i} "quoted"`, list: { id: "shared", name: "Demo" }, evidence: [{ source: "post" }],
+  }))
+  const data = { before: { cards: [] }, cards, statuses: [{ id: "lead-0", status: "Open" }], after: ["a", "b"] }
+  const sessions = { first: { cards: [] }, active: data, last: { cards: [{ id: "done" }] } }
+  let text = JSON.stringify({ version: 1, sessions })
+  const disk = {
+    async StatAsync() { return { exists: true, isDir: false, size: text.length, modified: 0 } },
+    async ReadFileAsync() { return { text } },
+    async WriteFileAsync(_path: string, value: string | Uint8Array) { text = String(value); return { ok: true } },
+  }
+  const store = Folder<{ queue: typeof data }>(disk, "smore-linkedin", "active", () => true, q => Array.isArray(q.cards))
+  const loaded = await store.read("queue", data)
+  loaded.cards[256].title = "Changed"
+  const captured = JSON.stringify({ version: 1, sessions: { ...sessions, active: loaded } })
+  const pending = store.write("queue", loaded)
+  loaded.cards[0].list.name = "Too late"
+  loaded.cards[512].evidence[0].source = "Too late"
+  loaded.statuses[0].status = "Too late"
+  loaded.after.pop()
+  await pending
+  assert.equal(text, captured)
+  text = text.replace('"done"', '"sent"')
+  await store.write("queue", data, undefined, latest => ({ ...latest, after: ["merged"] }))
+  assert.equal(text, captured.replace('"done"', '"sent"').replace('["a","b"]', '["merged"]'))
+  const saved = text
+  for (const target of ['"lead-0"', '"Changed"', '"lead-512"', '"Open"', '"merged"']) {
+    text = saved.replace(target, target.toUpperCase())
+    assert.notEqual(text, saved)
+    await assert.rejects(store.write("queue", data), /Saved drafts changed/)
+    assert.equal(text, saved.replace(target, target.toUpperCase()))
+  }
+})
+
 test("overlapping saves from two sessions preserve both drafts and detect a stale copy on return", async () => {
   let text = ""
   const disk = {
@@ -136,6 +217,30 @@ test("overlapping saves from two sessions preserve both drafts and detect a stal
   assert.deepEqual(JSON.parse(text).sessions, { first: [pending("a")], second: [pending("b")] })
   await assert.rejects(() => stale.write("queue", [pending("stale")]), /changed/)
   assert.deepEqual(await first.read("queue", []), [pending("a")])
+})
+
+test("A failed queue write requires a fresh read before any queued save can replace the file", async () => {
+  let text = JSON.stringify({ version: 1, sessions: { first: ["saved"], second: ["other"] } })
+  let attempts = 0
+  const disk = {
+    async StatAsync() { return { exists: true, isDir: false, size: text.length, modified: 0 } },
+    async ReadFileAsync() { return { text } },
+    async WriteFileAsync(_path: string, value: string | Uint8Array) {
+      if (!attempts++) return { ok: false }
+      text = String(value)
+      return { ok: true }
+    },
+  }
+  const store = Folder<{ queue: string[] }>(disk, "smore-linkedin", "first", () => true, Array.isArray)
+  await store.read("queue", [])
+  const first = store.write("queue", ["failed"])
+  const other = store.write("queue", ["pending"])
+  await assert.rejects(first, /save/)
+  await assert.rejects(other, /Saved drafts changed/)
+  assert.equal(attempts, 1)
+  assert.deepEqual(await store.read("queue", []), ["saved"])
+  await store.write("queue", ["reviewed"])
+  assert.deepEqual(JSON.parse(text).sessions, { first: ["reviewed"], second: ["other"] })
 })
 
 test("settings accept only manual or hourly checks and a positive whole learning threshold", () => {

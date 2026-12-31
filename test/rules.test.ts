@@ -5,11 +5,11 @@ import { cpSync, existsSync, linkSync, mkdirSync as make, mkdtempSync, readdirSy
 import { join, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { blueprint } from "../gui/blueprint.ts"
-import { citedSignal } from "../gui/adapter.ts"
+import { citedSignal, senderPeople } from "../gui/adapter.ts"
 import { OllieFolder } from "../gui/core/ollieFolder.ts"
 import { blank, validFile, type Queue } from "../gui/core/queue.ts"
 import { chatTools } from "../gui/core/evidence.ts"
-import { campaignRows, periods, meetings, personStatus } from "../gui/core/dashboard.ts"
+import { campaignRows, periods, meetings, personStatus, sharedPersonFields, type Person } from "../gui/core/dashboard.ts"
 import { DashboardCache } from "../gui/core/dashboardCache.ts"
 
 const checkout = resolve(import.meta.dirname, "..")
@@ -175,7 +175,7 @@ test("the signed-out plugin registers its panel, both shortcuts and a disposable
   const ctx = {
     GetService: (name: string) => services[name],
     CreateSignal: () => ({ Fire() {}, Version: () => 1 }),
-    CreateEditor: () => ({ Text: () => "", SetText() {}, Changed: { Connect() {} }, KeyPressed: { Connect() {} } }),
+    CreateEditor: () => ({ Text: () => "", SetText() {}, Blur() {}, Changed: { Connect: () => ({ Disconnect() {} }) }, KeyPressed: { Connect: () => ({ Disconnect() {} }) } }),
     AddPanel: (panel: PanelSpec) => panels.push(panel),
     AddCommand: (command: CommandSpec) => commands.push(command),
     AddSlot() {},
@@ -279,6 +279,12 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
   const team = { register: () => "ollie", setBadge: (_: string, count: number) => badges.push(count), unregister() {} }
   const listeners = new Set<() => void>()
   type Account = { workspaceId: string; profile: string; workspaceName?: string }
+  const editorListeners = new Set<(text: string) => void>()
+  const editors: Pick<Editor, "Text" | "SetText" | "Focused">[] = []
+  const editorSignal = { Connect(fn: (text: string) => void) {
+    editorListeners.add(fn)
+    return { Disconnect: () => editorListeners.delete(fn) }
+  } }
   const channel = { account: { workspaceId, profile } as Account | null, openAccount: () => { opened++ },
     session: () => sessionId, take: (id: string) => {
     const result = request.get(id)
@@ -287,6 +293,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
   } }
   const services: Record<string, unknown> = {
     Composer: { Active: () => true, Directory: () => directory, Quotable: () => true, Focus() {} },
+    Embeds: { Available: () => false },
     Store: { Memory: (key: string, initial: unknown) => ({
       Get: () => memory.get(key) ?? initial, Set: (value: unknown) => memory.set(key, value),
     }) },
@@ -334,7 +341,11 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     CreateSignal: () => ({ Fire() {}, Version: () => 1 }),
     CreateEditor() {
       let text = ""
-      return { Text: () => text, SetText: (s: string) => { text = s }, Focus() {}, Changed: { Connect() {} }, KeyPressed: { Connect() {} } }
+      let focus = false
+      const editor = { Text: () => text, SetText: (s: string) => { text = s },
+        Focus() { focus = true }, Blur() { focus = false }, Focused: () => focus, Changed: editorSignal, KeyPressed: editorSignal }
+      editors.push(editor)
+      return editor
     },
     AddSlot(spec: { at: string; render: typeof header }) { if (spec.at === "session.header") header = spec.render },
     AddCommand() {}, AddPanel(spec: { render: typeof render }) { render = spec.render },
@@ -383,7 +394,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
     await flush()
   }
   return { ctx, services, turn, start, lead, sender, policy, defaults, person_id, queue, path, session, dispatched, badges, links, calls, words, tree, control, press,
-    access, refresh, workspaceId, resource, responses, refusals,
+    access, refresh, workspaceId, resource, responses, refusals, editors, editorListeners,
     tools,
     profile, opened: () => opened, changeAccount: (account: Account | null, notify = true) => {
       channel.account = account
@@ -516,6 +527,152 @@ async function standaloneApproval(limited = true) {
   const setup = await loadPanel()
   return { ...f, url, saved: () => JSON.parse(saved), async mount() { setup(f.ctx); f.route(false); await flush() } }
 }
+
+test("Standalone Switch workspace waits for confirmation, opens sign-in and keeps each workspace's drafts separate", async () => {
+  const f = await standaloneApproval(false)
+  const other = "11111111-2222-3333-4444-555555555555"
+  const file = "smore-linkedin-queue.json"
+  const queue = (name: string) => ({ ...blank(), cards: [{ ...f.lead, row_id: name, pendingCampaign: name, state: "new",
+    detail: "", connection_id: f.sender.connection_id, signal_type: "linkedin_post", observed_at: "2026-01-01T00:00:00Z" }] })
+  const saved = JSON.stringify({ version: 1, sessions: {
+    [f.session]: queue("First campaign"), [f.session.replace(f.workspaceId, other)]: queue("Second campaign"),
+  } })
+  const files = new Map([[file, saved]])
+  Object.assign(f.ctx.GetService("App"), {
+    async ListDataDirAsync() { return [...files.keys()].map(name => ({ name })) },
+    async ReadDataFileAsync(name: string) { return files.get(name) ?? null },
+    async WriteDataFileAsync(name: string, value: string) { files.set(name, value); return { ok: true } },
+    async DeleteDataFileAsync(name: string) { return files.delete(name) },
+  })
+  let confirm = false
+  let revoked = 0
+  const state = "s".repeat(43), code = "c".repeat(43)
+  Object.assign(f.ctx.GetService("Dialog"), { ConfirmAsync: async () => confirm,
+    PromptAsync: async () => `http://127.0.0.1:41234/callback?state=${state}&code=${code}` })
+  Object.assign(f.ctx.GetService("Process"), { Spawn: () => ({
+    Running: () => true, Kill() {}, Exited: { Connect() {} },
+    Output: { Connect(fn: (stream: string, text: string) => void) {
+      fn("stdout", JSON.stringify({ port: 41234, state, verifier: code, challenge: code }) + "\n")
+    } },
+  }) })
+  const service = f.ctx.GetService("Http")
+  const send = service.FetchAsync
+  Object.assign(service, { async FetchAsync(req: HttpRequest) {
+    if (req.url.endsWith("/.well-known/oauth-authorization-server")) return { ok: true, json: {
+      issuer: "https://app.makesmores.com", revocation_endpoint: "https://app.makesmores.com/oauth/revoke" } }
+    if (req.url.endsWith("/oauth/revoke")) { revoked++; return { ok: true } }
+    if (req.url.endsWith("/oauth/register")) return { ok: true, json: { client_id: "second-client" } }
+    if (req.url.endsWith("/oauth/token")) return { ok: true, json: { resource: f.resource, token_type: "Bearer",
+      scope: blueprint.scopes.join(" "), access_token: "second-access", refresh_token: "second-refresh" } }
+    return send(req)
+  } })
+  await f.mount()
+  try {
+    assert.match(f.words(), /First campaign/)
+    assert.doesNotMatch(f.words(), /Second campaign/)
+    await f.press("tab", "Settings")
+    assert.equal(f.control("workspace").text, "Switch workspace")
+    await f.press("workspace")
+    assert.equal(f.removed(), false)
+    assert.equal(revoked, 0)
+    assert.equal(f.links.length, 0)
+    assert.equal(f.saved().workspace, f.workspaceId)
+    assert.match(f.words(), /Approved workspace/)
+    assert.ok(!f.words().includes(f.workspaceId))
+    confirm = true
+    await f.press("workspace")
+    assert.equal(f.removed(), true)
+    assert.equal(revoked, 1)
+    assert.match(f.links.at(-1)!, /\/oauth\/authorize\?client_id=second-client&/)
+    assert.doesNotMatch(f.words(), /First campaign|Second campaign/)
+    f.responses.smore_list_linkedin_connections = () => ({ connections: [f.sender], connect_url: f.url.replace(f.workspaceId, other) })
+    await f.press("paste")
+    await flush()
+    assert.equal(f.saved().workspace, other)
+    assert.match(f.words(), /Second campaign/)
+    assert.doesNotMatch(f.words(), /First campaign/)
+    assert.equal(files.get(file), saved)
+    assert.deepEqual(f.dispatched, [])
+  } finally { f.dispose() }
+})
+
+test("Switching chats disconnects old editors, including an open comment, before loading another session", async () => {
+  const f = await standaloneApproval(false)
+  await f.mount()
+  try {
+    assert.equal(f.editorListeners.size, 6)
+    for (let i = 0; i < 12; i++) {
+      const initial = [...f.editorListeners]
+      await f.press("debug")
+      await f.press("comment")
+      assert.equal(f.editorListeners.size, 8)
+      const comment = f.control("comment-text").editor!
+      comment.SetText("Discard this comment")
+      await f.press("cancel-comment")
+      assert.equal(comment.Text(), "")
+      assert.deepEqual([...f.editorListeners], initial)
+      await f.press("comment")
+      assert.equal(f.control("comment-text").editor, comment)
+      assert.equal(comment.Text(), "")
+      for (const editor of f.editors) editor.SetText("Private to this chat")
+      const previous = [...f.editorListeners]
+      f.route(i % 2 === 0)
+      await flush()
+      assert.equal(f.editors.length, 6)
+      assert.ok(f.editors.every(editor => !editor.Text() && !editor.Focused()))
+      assert.equal(f.editorListeners.size, 6)
+      assert.ok(previous.every(listener => !f.editorListeners.has(listener)))
+    }
+    await f.press("tab", "Settings")
+    const prior = [...f.editorListeners]
+    for (const editor of f.editors) editor.SetText("Private to this account")
+    await f.press("signOut")
+    assert.ok(f.editors.every(editor => !editor.Text() && !editor.Focused()))
+    assert.ok(prior.every(listener => !f.editorListeners.has(listener)))
+  } finally { f.dispose() }
+  assert.equal(f.editorListeners.size, 0)
+})
+
+test("An old comment lookup and stale controls leave the next chat's editor and composer alone", async () => {
+  const f = await standaloneApproval(false)
+  const pending = gate()
+  const quotes: ComposerQuoteSpec[] = []
+  let reading = false
+  Object.assign(f.ctx.GetService("Workspace"), { async ReadFileAsync() {
+    reading = true
+    await pending.wait
+    return {}
+  } })
+  Object.assign(f.ctx.GetService("Composer"), { Directory: () => f.ctx.GetService("Sessions").Routed()?.directory,
+    AttachQuote: (quote: ComposerQuoteSpec) => quotes.push(quote) })
+  await f.mount()
+  try {
+    await f.press("debug")
+    await f.press("comment")
+    const editor = f.control("comment-text").editor!
+    editor.SetText("Private to the first chat")
+    const cancel = f.control("cancel-comment").onPress!
+    const attach = f.control("add-comment").onPress!
+    attach()
+    assert.equal(reading, true)
+    f.route(true)
+    await flush()
+    await f.press("debug")
+    await f.press("comment")
+    assert.equal(f.control("comment-text").editor, editor)
+    assert.equal(editor.Text(), "")
+    editor.SetText("Private to the second chat")
+    pending.release()
+    await flush()
+    cancel()
+    attach()
+    await flush()
+    assert.equal(f.control("comment-text").editor!.Text(), "Private to the second chat")
+    assert.equal(f.editorListeners.size, 8)
+    assert.deepEqual(quotes, [])
+    assert.deepEqual(f.dispatched, [])
+  } finally { pending.release(); f.dispose() }
+})
 
 test("standalone list import checks identities, authorship and approvals and binds the chosen campaign", async () => {
   const f = await standaloneApproval(false)
@@ -842,6 +999,151 @@ test("Dashboard keeps both Ready campaigns and their neighbors in place while co
     await flush()
     assert.match(f.words(), /15 people · 2 ready in Outbox/)
     assert.deepEqual(rows(), expected)
+    assert.deepEqual(f.dispatched, [])
+  } finally { release(); f.dispose() }
+})
+
+test("Dashboard skips saved activity for read-only and incomplete grants", async () => {
+  for (const scopes of [blueprint.scopes.slice(0, 3), blueprint.scopes.slice(0, 4)]) {
+    const f = await standaloneApproval()
+    const secrets = f.ctx.GetService("Secrets")
+    Object.assign(secrets, { GetAsync: async () => JSON.stringify({ ...f.saved(), scopes }) })
+    const paths = new Set<string>()
+    Object.assign(f.ctx.GetService("App"), {
+      async ReadDataFileAsync(name: string) { paths.add(name); return null },
+      async WriteDataFileAsync(name: string) { paths.add(name); return { ok: true } },
+      async DeleteDataFileAsync(name: string) { paths.add(name); return true },
+    })
+    f.responses.smore_list_workspace_campaigns = () => ({ items: [{ id: "show", name: "Live campaign", status: "active" }] })
+    f.responses.smore_list_linkedin_people = () => ({ items: [] })
+    await f.mount()
+    try {
+      f.tree()
+      await flush()
+      assert.match(f.words(), /Live campaign/)
+      await f.press("overview")
+      await flush()
+      assert.equal(f.sent("smore_list_linkedin_people").length, 2)
+      assert.deepEqual([...paths].filter(name => name.startsWith("dashboard-")), [])
+      assert.deepEqual(f.dispatched, [])
+    } finally { f.dispose() }
+  }
+})
+
+test("Opening a ready campaign before its workspace ID arrives keeps the same drafts selected", async () => {
+  for (const outbox of [false, true]) {
+    const f = await standaloneApproval(false)
+    const cards = ["Spring", "Winter", "Spring"].map((name, i) => ({
+      ...f.lead, profile_url: `${f.lead.profile_url}-${i}`, row_id: `row-${i}`, state: "new", detail: "",
+      signal_type: "linkedin_post", observed_at: "2026-01-01T00:00:00Z", pendingCampaign: name, connection_id: f.sender.connection_id,
+    }))
+    const files = new Map([["smore-linkedin-queue.json", JSON.stringify({ version: 1, sessions: { [f.session]: { ...blank(), cards } } })]])
+    Object.assign(f.ctx.GetService("App"), {
+      async ListDataDirAsync() { return [...files.keys()].map(name => ({ name })) },
+      async ReadDataFileAsync(name: string) { return files.get(name) ?? null },
+      async WriteDataFileAsync(name: string, value: string) { files.set(name, value); return { ok: true } },
+    })
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { release = resolve })
+    const match = { id: "shared", name: "Spring", status: "active" }
+    f.responses.smore_list_workspace_campaigns = async () => { await waiting; return { items: [match] } }
+    f.responses.smore_list_linkedin_people = () => ({ items: [] })
+    await f.mount()
+    try {
+      f.tree()
+      await flush()
+      await f.press("campaignLeads:local:Spring")
+      assert.equal(f.control("queueLeads:campaign:local:Spring").text, "Open in Outbox (2)")
+      if (outbox) await f.press("queueLeads:campaign:local:Spring")
+      release()
+      await flush()
+      if (!outbox) {
+        assert.equal(f.control("queueLeads:campaign:shared").text, "Open in Outbox (2)")
+        await f.press("queueLeads:campaign:shared")
+      }
+      assert.equal(f.control("tab-New").label, "New (2)")
+      assert.deepEqual(f.tree().filter(w => w.key?.startsWith("showLead:")).map(w => w.key).sort(), ["showLead:row-0", "showLead:row-2"])
+      assert.deepEqual(f.dispatched, [])
+    } finally { release(); f.dispose() }
+  }
+})
+
+test("Dashboard puts 800 and 3 local drafts in their own section before four campaigns with invitation history", async () => {
+  const f = await standaloneApproval(false)
+  const large = "Winter prospects"
+  const small = "Design partners"
+  const cards = Array.from({ length: 803 }, (_, i) => {
+    const name = i < 3 ? small : large
+    return { ...f.lead, row_id: `row-${i}`, profile_url: `${f.lead.profile_url}-${i}`, connection_id: f.sender.connection_id,
+      list: { id: i < 3 ? "first" : "second", name, member: f.sender.member_urn }, pendingCampaign: name,
+      signal_type: "linkedin_post", observed_at: "2026-01-01T00:00:00Z", state: "new", detail: "", ...(i >= 3 && { crm: "Open" }) }
+  })
+  const files = new Map([["smore-linkedin-queue.json", JSON.stringify({ version: 1, sessions: { [f.session]: { ...blank(), cards } } })]])
+  Object.assign(f.ctx.GetService("App"), {
+    async ListDataDirAsync() { return [...files.keys()].map(name => ({ name })) },
+    async ReadDataFileAsync(name: string) { return files.get(name) ?? null },
+    async WriteDataFileAsync(name: string, value: string) { files.set(name, value); return { ok: true } },
+    async DeleteDataFileAsync(name: string) { return files.delete(name) },
+  })
+  const campaigns = ["Agency", "Software", "Technology", "Vendors", "Year end"].map((name, i) => ({ name, id: `team-${i}`, status: "active" }))
+  const past = [378, 183, 13, 55].flatMap((count, k) => Array.from({ length: count }, (_, i) => ({
+    contact_id: `${k}-${i}`, name: "Prior contact", state: "invite_sent", invited_at: "2026-01-01T00:00:00Z",
+    workspace_campaign: k < 3 ? campaigns[k] : null,
+  })))
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  f.responses.smore_list_workspace_campaigns = () => ({ items: campaigns })
+  f.responses.smore_list_linkedin_people = async () => { await waiting; return { items: past } }
+  const keys = (group: Widget) => group.children?.map(w => w.key).filter(k => k?.startsWith("campaignLeads:"))
+  const check = (loaded: boolean) => {
+    for (const width of [470, 1043]) {
+      const tree = f.tree(width, 770)
+      const groups = tree.filter(w => w.key === "ready-campaigns" || w.key === "other-campaigns")
+      assert.deepEqual(groups.map(w => w.label), ["Ready in Outbox", "Other campaigns"])
+      assert.equal(tree.some(w => w.text === "Ready"), false)
+      assert.equal(tree.find(w => w.text === "1 new reply")?.kind, "text")
+      assert.equal(tree.filter(w => w.kind === "badge" && /new repl|in Outbox/.test(w.text ?? "")).length, 0)
+      assert.equal(tree.find(w => w.key === "needsReply")?.text, "Open Inbox")
+      assert.deepEqual(keys(groups[0]), [`campaignLeads:local:${large}`, `campaignLeads:local:${small}`])
+      assert.deepEqual(keys(groups[1]), [...(loaded ? ["campaignLeads:"] : []), ...campaigns.map(c => `campaignLeads:${c.id}`)])
+      assert.deepEqual(tree.map(w => w.text).filter(t => t?.includes("ready in Outbox")),
+        ["800 people · 800 ready in Outbox", "3 people · 3 ready in Outbox"])
+    }
+  }
+  await f.mount()
+  try {
+    f.tree()
+    await flush()
+    check(false)
+    release()
+    await flush()
+    check(true)
+    assert.match(f.words(), /378 people/)
+    for (const [name, count] of [[large, 800], [small, 3]] as const) {
+      await f.press(`campaignLeads:local:${name}`)
+      assert.equal(f.control(`queueLeads:campaign:local:${name}`).text, `Open in Outbox (${count})`)
+      await f.press(`queueLeads:campaign:local:${name}`)
+      assert.equal(f.control("tab-New").label, `New (${count})`)
+      await f.press("tab", "Dashboard")
+      check(true)
+    }
+    assert.equal(f.sent("smore_list_linkedin_people").length, 1)
+    await f.press("overview")
+    await flush()
+    check(true)
+    assert.equal(f.sent("smore_list_linkedin_people").length, 2)
+    await f.press("needsReply")
+    assert.ok(f.tree().some(w => w.label === "Open conversation with Sam Lee"))
+    await f.press("tab", "Dashboard")
+    f.responses.smore_list_linkedin_conversations = () => ({ items: [] })
+    await f.press("overview")
+    await flush()
+    for (const width of [470, 1043]) {
+      const tree = f.tree(width, 770)
+      assert.equal(tree.find(w => w.text === "803 drafts ready to review")?.kind, "text")
+      assert.equal(tree.some(w => w.text === "803 in Outbox" || w.text === "Ready" || w.key === "needsReply"), false)
+      assert.equal(tree.find(w => w.key === "tab:Outreach")?.text, "Open Outbox")
+    }
     assert.deepEqual(f.dispatched, [])
   } finally { release(); f.dispose() }
 })
@@ -1852,6 +2154,39 @@ test("Dashboard reads activity, counts each campaign contact once and opens filt
     assert.equal(f.sent("smore_submit_linkedin_message").length, 0)
     assert.equal(f.sent("smore_append_linkedin_campaign").length, 0)
   } finally { f.dispose() }
+})
+
+test("People refresh reuses identical contacts by ID and preserves the previous directory when activity or campaigns change", async () => {
+  const campaign = { id: "one", name: "Design" }
+  const invited = "2026-01-01T03:00:00Z"
+  const person: Person = { id: "a", name: "Sam", title: "Designer", company: "Design studio",
+    state: "invited", invited, accepted: "", replied: "", campaign, url: "https://www.linkedin.com/in/sam" }
+  const original = [{ ...person, id: "b" }, person, { ...person, id: "removed" }]
+  const before = JSON.stringify(original)
+  const update = sharedPersonFields(original)
+  for (const change of [{ name: "Robin" }, { title: "Partner" }, { company: "Another studio" }, { url: "" },
+    { state: "accepted" }, { invited: "" }, { accepted: invited }, { replied: invited },
+    { campaign: { ...campaign, id: "two" } }, { campaign: { ...campaign, name: "New name" } }, { campaign: undefined }]) {
+    const next = update({ ...person, ...change })
+    assert.notEqual(next, person)
+    assert.deepEqual(next, { ...person, ...change })
+  }
+  const f = desktop("/local", false)
+  const row = { name: person.name, title: person.title, company: person.company, linkedin_url: person.url, state: person.state,
+    invited_at: person.invited, workspace_campaign: { ...campaign }, connection_id: f.sender.connection_id, sender_urn: f.sender.member_urn }
+  const api = { tools: async () => [], call: async <T>(_name: string, args: Record<string, unknown>) =>
+    (args.cursor ? { items: [{ ...row, contact_id: "b" }, { ...row, contact_id: "c", title: "Founder" }] } :
+      { items: [{ ...row, contact_id: "a" }, { ...row, contact_id: "c" }], next_cursor: "next" }) as T }
+  const rows = await senderPeople(api, f.sender, () => {}, sharedPersonFields(original))
+  assert.deepEqual(rows.map(row => row.id), ["a", "c", "b"])
+  assert.equal(rows[0], original[1])
+  assert.equal(rows[2], original[0])
+  assert.equal(rows[1].title, "Founder")
+  let reads = 0
+  await assert.rejects(senderPeople(api, f.sender, () => { if (++reads === 3) throw new Error("Sender changed") },
+    sharedPersonFields(original)), /Sender changed/)
+  await assert.rejects(senderPeople(api, { ...f.sender, member_urn: "another" }, () => {}, sharedPersonFields(original)), /LinkedIn contact/)
+  assert.equal(JSON.stringify(original), before)
 })
 
 test("Campaigns with identical names keep separate totals and account-only invitations", () => {
@@ -5639,7 +5974,7 @@ for (const timing of ["before", "during", "after", "lost acknowledgement"]) for 
   })
 }
 
-for (const outcome of ["lock", "lost lock", "accepted", "blocked", "unknown", "changed", "receipt save", "lost receipt save",
+for (const outcome of ["lock", "lost lock", "accepted", "blocked", "conversation_changed", "activity_conflict", "unknown", "changed", "receipt save", "lost receipt save",
     "failed receipt save", "failed opt-out", "saved opt-out", "changed opt-out"]) for (const early of [false, true]) {
   test(`standalone reply across a session switch: ${outcome}, return early=${early}`, async () => {
     const directory = realpathSync(mkdtempSync(join(tmpdir(), "ollie-local-")))
@@ -5741,7 +6076,9 @@ for (const outcome of ["lock", "lost lock", "accepted", "blocked", "unknown", "c
         return fetch(req)
       } })
       const receipt = { reply_id: "one", run_id: "approved" }
-      if (outcome === "blocked" || outcome === "unknown") f.refusals.set(tool, outcome === "unknown" ? "send_unknown" : "credits_required")
+      const conflict = outcome === "conversation_changed" || outcome === "activity_conflict"
+      if (conflict) f.refusals.set(tool, outcome)
+      else if (outcome === "blocked" || outcome === "unknown") f.refusals.set(tool, outcome === "unknown" ? "send_unknown" : "credits_required")
       else f.responses[tool] = () => receipt
       f.responses.smore_get_linkedin_reply = () => ({ ...receipt, delivery: "sent",
         conversation_urn: "urn:li:conversation:sam", expected_inbound_urn: "incoming" })
@@ -5757,8 +6094,14 @@ for (const outcome of ["lock", "lost lock", "accepted", "blocked", "unknown", "c
       }
       if (early) f.route(false)
       await flush()
+      if (!early && !saving && !lock) {
+        await f.press("tab", "Inbox")
+        await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
+        f.control("reply:input").editor!.SetText("Different chat, same sender.")
+      }
       pause.release()
       await flush()
+      if (!early && !saving && !lock) assert.equal(f.control("reply:input").editor!.Text(), "Different chat, same sender.")
       if (!early) f.route(false)
       await flush()
       assert.equal(other.size, 0)
@@ -5771,7 +6114,7 @@ for (const outcome of ["lock", "lost lock", "accepted", "blocked", "unknown", "c
         assert.equal(saved().replies[0].receipt.state, "sent")
       } else if (outcome === "changed") assert.deepEqual(saved(), changed)
       else {
-        const state = outcome === "unknown" ? "checking" : outcome === "blocked" ? "blocked" : "sent"
+        const state = outcome === "unknown" ? "checking" : outcome === "blocked" || conflict ? "blocked" : "sent"
         assert.equal(saved().replies[0].receipt.state, state)
         if (state === "sent") assert.deepEqual(saved().replies[0].receipt, { state, receiptId: "one", runId: "approved" })
       }
@@ -5929,6 +6272,8 @@ test("the installer can be repeated and removes only its own LinkedIn link", () 
 })
 
 test("Camp sign-out while reviewing a reply clears the panel, approval, badge and relay even without a foreground session", () => windowTest(async f => {
+  let embedChecks = 0
+  Object.assign(f.ctx.GetService("Embeds"), { Available: () => { embedChecks++; return false } })
   await f.press("tab", "Inbox")
   await f.press(JSON.stringify([f.sender.member_urn, "urn:li:conversation:sam", ""]))
   f.control("reply:input").editor!.SetText("Monday works.")
@@ -5950,6 +6295,7 @@ test("Camp sign-out while reviewing a reply clears the panel, approval, badge an
   await flush()
   assert.ok(f.words().includes("Choose your S’more account in Camp"))
   assert.equal(f.control("signIn").label, "Sign in")
+  assert.equal(embedChecks, 0)
   assert.ok(!f.tree().some(node => node.key === "limited"))
   assert.equal(f.calls.length, before)
   assert.deepEqual(f.dispatched, [])

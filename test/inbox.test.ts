@@ -141,6 +141,109 @@ test("private dashboard cache separates senders, expires saved activity and acce
   assert.equal(await cache().load(), undefined)
 })
 
+function dashboardStorage() {
+  const files = new Map<string, string>()
+  const index = "dashboard-v1.json"
+  let busy = false
+  let token = 0
+  const lock = { Get: () => busy, Set(value: boolean) { busy = value } } as StoreValue<boolean>
+  const app = {
+    async ReadDataFileAsync(name: string) { return files.get(name) ?? null },
+    async WriteDataFileAsync(name: string, value: string | Uint8Array) { files.set(name, String(value)); return { ok: true } },
+    async ListDataDirAsync() { return [...files.keys()].map(name => ({ name, path: name, isDir: false, size: 0, modified: 0 })) },
+    async DeleteDataFileAsync(name: string) { return files.delete(name) },
+  }
+  const cache = (scope = "one", connection = "sender", member = "member", id?: string) =>
+    DashboardCache(app, lock, scope, connection, member, () => id ?? `token${++token}`)
+  const campaign = { id: "design", name: "Design teams" }
+  const directory = (count = 1001) => ({ campaigns: [campaign], people: Array.from({ length: count }, (_, i) => ({
+    id: String(1000 + i), name: `Contact ${i}`, title: "Designer", company: "Oak", url: "", state: "invite_sent",
+    invited: "2026-01-01T00:00:00Z", accepted: "", replied: "", ...(i % 2 === 0 && { campaign }),
+  })) })
+  const pages = () => [...files.keys()].filter(name => name.startsWith("dashboard-people-")).sort()
+  return { files, index, cache, directory, pages, app, lock }
+}
+
+test("Dashboard restores every page together and rejects missing, foreign, duplicate or damaged contacts", async () => {
+  const { files, index, cache, directory, pages } = dashboardStorage()
+  const original = directory()
+  const saved = cache()
+  const account = { status: "paused", name: "Account campaign", follow_up_delay_seconds: 90 }
+  await saved.account(account, () => true)
+  await saved.directory(original, () => true)
+  assert.equal(pages().length, 3)
+  assert.deepEqual((await cache().load())?.directory?.people, original.people)
+  assert.equal(await cache("one", "different").load(), undefined)
+  assert.equal(await cache("one", "sender", "different").load(), undefined)
+  const last = "dashboard-people-token1-1000.json"
+  const good = files.get(last)!
+  const page = JSON.parse(good)
+  const item = page.items[0]
+  for (const bad of [null, "{", JSON.stringify({ ...page, key: page.key.replace("member", "second") }),
+    JSON.stringify({ ...page, token: "token2" }), JSON.stringify({ ...page, offset: 1001 }),
+    JSON.stringify({ ...page, items: [["1000", ...item.slice(1)]] }),
+    JSON.stringify({ ...page, items: [[item[0], " ".repeat(item[1].length), ...item.slice(2)]] })]) {
+    if (bad === null) files.delete(last)
+    else files.set(last, bad)
+    const restored = await cache().load()
+    assert.equal(restored?.directory, undefined)
+    assert.deepEqual(restored?.account?.value, account)
+  }
+  files.set(last, good)
+  let reads = 0
+  assert.equal(await cache().load(() => ++reads < 3), undefined)
+  const damaged = JSON.parse(files.get(index)!)
+  damaged[0].directory.size++
+  files.set(index, JSON.stringify(damaged))
+  assert.equal((await cache().load())?.directory, undefined)
+})
+
+test("Dashboard abandons interrupted page writes and preserves the last published snapshot", async () => {
+  const { app, index, cache, files, directory, lock } = dashboardStorage()
+  const first = directory(1)
+  await cache().directory(first, () => true)
+  const previous = new Map(files)
+  const write = app.WriteDataFileAsync
+  for (const failed of ["page", "index", "stale", "read", "collision", "duplicate", "oversize"]) {
+    let current = true
+    const d = directory(501)
+    if (failed === "duplicate") d.people[500].id = d.people[0].id
+    if (failed === "oversize") d.people[500].title = "x".repeat(1000000)
+    const read = app.ReadDataFileAsync
+    if (failed === "read") app.ReadDataFileAsync = async () => { throw new Error("Unavailable") }
+    app.WriteDataFileAsync = async (name, value) => {
+      if (failed === "page" && name.endsWith("-500.json") || failed === "index" && name === index) return { ok: false }
+      if (failed === "stale" && name.endsWith("-0.json")) current = false
+      return write(name, value)
+    }
+    await cache("one", "sender", "member", failed === "collision" ? "token1" : undefined).directory(d, () => current)
+    app.ReadDataFileAsync = read
+    app.WriteDataFileAsync = write
+    assert.equal(lock.Get(), false)
+    assert.deepEqual(files, previous, failed)
+    assert.deepEqual((await cache().load())?.directory?.people, first.people)
+  }
+  const fresh = directory(502)
+  await cache().directory(fresh, () => true)
+  assert.deepEqual((await cache().load())?.directory?.people, fresh.people)
+  assert.equal(files.has("dashboard-people-token1-0.json"), false)
+})
+
+test("Dashboard prunes only orphaned pages and keeps four distinct sender snapshots", async () => {
+  const { files, directory, pages, cache, index } = dashboardStorage()
+  const keep = ["smore-linkedin-queue.json", "inbox-v1.json", "dashboard-people-archive.json", "drafts-test.json"]
+  for (const file of keep) files.set(file, "untouched")
+  files.set("dashboard-people-interrupted-0.json", "orphan")
+  for (const name of ["a", "b", "c", "d", "e"]) await cache(name).directory(directory(501), () => true)
+  assert.equal((await cache("a").load()), undefined)
+  assert.equal(JSON.parse(files.get(index)!).length, 4)
+  assert.equal(pages().length, 9)
+  assert.equal(files.has("dashboard-people-interrupted-0.json"), false)
+  assert.equal(files.has("dashboard-people-token1-0.json"), false)
+  for (const name of ["b", "c", "d", "e"]) assert.equal((await cache(name).load())?.directory?.people.length, 501)
+  for (const file of keep) assert.equal(files.get(file), "untouched")
+})
+
 test("incremental inbox and thread reuse five matching anchors and discard conflicting cached pages", async () => {
   const rows = Array.from({ length: 8 }, (_, i) => ({ ...row, urn: `${urn}:${i}`, latest_at: when(9 - i) }))
   const prior = { items: rows, reused: false }
@@ -596,6 +699,100 @@ function activation(): Activation {
       person_id: "c275a6b0-b065-4e9a-bebb-9fa31f572d57", after_accept_delay_seconds: 0, follow_up_delay_seconds: 3600,
       templates: { after_accept: "Thanks, {first_name}." }, previews: { after_accept: "Thanks, Sam." } } }
 }
+
+test("One draft edit copies only its card and leaves the original queue intact if saving fails", async () => {
+  const memory = queueDisk()
+  const store = await memory.open()
+  await store.update(q => {
+    q.cards = [leadCard("first"), leadCard("second")]
+    q.cards[0].list = { id: "design", name: "Design", member: sender.member_urn }
+    q.cards[0].campaign = { id: "winter", name: "Winter" }
+  })
+  const initial = store.value
+  await store.updateCard("first", card => {
+    assert.ok(card?.list && card.campaign)
+    card.list.name = "Design leaders"
+    card.campaign.name = "Winter prospects"
+    card.crm = "Open"
+  })
+  assert.equal(initial.cards[0].list?.name, "Design")
+  assert.equal(initial.cards[0].campaign?.name, "Winter")
+  assert.equal(initial.cards[0].crm, undefined)
+  assert.equal(initial.cards[1], store.value.cards[1])
+  assert.deepEqual(memory.saved(), store.value)
+  const saved = store.value
+  memory.disk.WriteFileAsync = async () => ({ ok: false })
+  await assert.rejects(store.updateCard("first", card => {
+    assert.ok(card?.list)
+    card.list.name = "Unsaved"
+    card.crm = "Unqualified"
+    card.state = "skipped"
+  }), /save/)
+  assert.equal(store.value, saved)
+  assert.equal(store.value.cards[0].crm, "Open")
+  assert.deepEqual(memory.saved(), saved)
+  assert.equal(store.available, false)
+})
+
+test("Contact status edits keep the draft list and pending approvals intact on success and failure", async () => {
+  const memory = queueDisk()
+  const store = await memory.open()
+  const contact = { connection: "selected", member: "member-a", contact: "one", status: "Working" as const }
+  const other = { ...contact, member: "member-b" }
+  await store.update(q => {
+    q.cards = [leadCard("first")]
+    q.statuses = [contact, other]
+    lockReply(q, key, normal)
+  })
+  const before = store.value
+  const updated = { ...contact, status: "Qualified" as const }
+  await store.updateContact(updated)
+  assert.equal(store.value.cards, before.cards)
+  assert.equal(store.value.replies, before.replies)
+  assert.deepEqual(before.statuses, [contact, other])
+  assert.deepEqual(memory.saved().statuses, [other, updated])
+  const saved = store.value
+  memory.disk.WriteFileAsync = async () => ({ ok: false })
+  await assert.rejects(store.updateContact(contact), /save/)
+  assert.equal(store.value, saved)
+  assert.deepEqual(memory.saved(), saved)
+  assert.equal((await memory.open()).value.replies[0].receipt.state, "checking")
+})
+
+test("Reloaded drafts share identical list and campaign details until an edit, preserving different names and members", async () => {
+  const memory = queueDisk()
+  const store = await memory.open()
+  await store.update(q => {
+    q.cards = ["first", "second", "third"].map((id, i) => ({
+      ...leadCard(id),
+      list: { id: "design", name: "Design", member: i === 2 ? "another-member" : sender.member_urn },
+      campaign: { id: "winter", name: i === 2 ? "Renamed" : "Winter" },
+    }))
+  })
+  const reloaded = await memory.open()
+  const [first, second, third] = reloaded.value.cards
+  assert.equal(first.list, second.list)
+  assert.equal(first.campaign, second.campaign)
+  assert.notEqual(first.list, third.list)
+  assert.notEqual(first.campaign, third.campaign)
+  await reloaded.updateCard("first", row => {
+    assert.ok(row?.list && row.campaign)
+    row.list.name = "Revised list"
+    row.campaign.name = "Revised campaign"
+  })
+  assert.deepEqual(reloaded.value.cards.slice(1), [second, third])
+  assert.equal(second.list?.name, "Design")
+  assert.equal(second.campaign?.name, "Winter")
+  await reloaded.update(q => {
+    q.cards[1].list!.name = "Second list"
+    q.cards[1].campaign!.name = "Second campaign"
+  })
+  const saved = memory.saved()
+  assert.deepEqual(saved.cards.map(c => c.list?.name), ["Revised list", "Second list", "Design"])
+  assert.deepEqual(saved.cards.map(c => c.campaign?.name), ["Revised campaign", "Second campaign", "Renamed"])
+  assert.equal(saved.cards[2].list?.member, "another-member")
+  assert.deepEqual((await memory.open()).value, saved)
+})
 
 test("two simultaneous clicks wait for the durable reply lock and only the first can dispatch", async () => {
   const memory = queueDisk(), store = await memory.open(), f = fixture([queued])

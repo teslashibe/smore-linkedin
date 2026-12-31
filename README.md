@@ -10,15 +10,19 @@ In OpenCode Desktop, use a release of the app that supports GUI plugin contract 
 
 Camp supplies `openwork-python` for the browser callback. Standalone users can use **Paste return address** when the callback helper is unavailable. The research helper requires Python 3.11 or later and a separate authorized S’more API key in `SMORE_API_KEY` or the macOS Keychain service `smore-api-key`. You can also use an authorized S’more MCP connection. The skill never reads your panel token.
 
-1. Choose **Sign in** and approve your workspace in the browser. If the browser can’t return to the sidebar, select **Paste return address** and paste the complete return address there.
-2. In Camp, approve the workspace you selected in Camp and choose **Use Camp workspace**. The standalone plugin finds the workspace you approved automatically. If it can’t verify access, choose **Try again**.
-3. Choose a connected LinkedIn sender. A standalone read-only session keeps this choice in memory. Use the picker in **Inbox** or **Settings** to switch senders. If none are available, follow **Connect LinkedIn in S’more**, then reload. Check the sender’s working hours, time zone and account limits. **Edit in S’more Settings** opens the website.
+1. In standalone Desktop, choose **Sign in** and approve your workspace in the browser. If the browser can’t return to the sidebar, select **Paste return address** and paste the complete return address there. The plugin finds the approved workspace automatically. If it can’t verify access, choose **Try again**.
+2. In Camp, select your workspace in **Settings → S’more account**. The panel uses Camp’s shared sign-in when available. If it asks you to sign in separately, approve that workspace in the browser and choose **Use Camp workspace**.
+3. Choose a connected LinkedIn sender. To switch senders, use the dropdown at the top of **Dashboard** or **Inbox**, or open **Settings**. A standalone read-only session keeps this choice in memory. If no senders appear, follow **Connect LinkedIn in S’more**, then reload. Check the sender’s working hours, time zone and account limits. **Edit in S’more Settings** opens the website.
+
+To change workspaces, scroll to **S’more workspace** at the bottom of the plugin’s **Settings** tab and choose **Switch workspace**. In standalone Desktop, confirm sign-out and approve the new workspace in your browser. In Camp, this opens the workspace picker. Saved drafts stay with their original workspace and chat.
 
 Sign in requests LinkedIn outreach read, send and cancel permissions, activity and inbox read access, automation write and approval, outbound list read access and research read access. Your workspace determines which actions you can use. If you have a saved read-only session, sign out and sign in again to request all permissions. You can still review stored conversations when a fresh check is unavailable.
 
 ## Check activity and manage leads
 
-**Dashboard** opens first. Compare the last 7, 30 or 90 days with the previous period in your sender’s time zone. Select a campaign to see its leads. The panel builds campaign totals from LinkedIn People and local drafts. Meeting counts use conversations marked **Meeting booked**.
+**Dashboard** opens first. Compare the last 7, 30 or 90 days with the previous period in your sender’s time zone. Meeting counts use conversations marked **Meeting booked**.
+
+**Ready in Outbox** lists campaigns with drafts to review, largest queue first. **Other campaigns** follows in alphabetical order. Loading invitation, acceptance and reply totals leaves the ready campaigns in place. Select a campaign to see its leads, then choose **Open in Outbox** to review its drafts.
 
 In **Leads**, select a prospect to review their activity or change their local status: New, Open, Working, Qualified or Unqualified. Accepted and Replied show LinkedIn activity. Open a draft in **Outbox** to edit the invitation before you approve it.
 
@@ -64,13 +68,13 @@ If S’more refuses a request, check the reason in the thread or under **Outbox 
 
 **Learn from confirmed sends** starts off. When enabled, S’more uses the approved text and relevant signal or conversation context only after confirmed delivery. Drafts, automatic template messages and uncertain deliveries do not count. Personalization starts at 100 confirmed examples by default. Changing that threshold in **Settings** does not change the two writing milestones. Turning learning off stops new contributions and personalized drafting. You can still request ordinary batches once you qualify.
 
-The panel calls `https://app.makesmores.com/api/v1/mcp` with a workspace-bound OAuth grant. The OS keychain entry is `smore.oauth.smore-linkedin`. Changing accounts, switching workspaces or signing out of Camp disconnects the previous grant. **Sign out** removes the local grant. If prompted, finish revoking access under **S’more Settings → Connections → MCP and API**. Check **Automations** if Camp cannot confirm a scheduled pause.
+Standalone Desktop calls `https://app.makesmores.com/api/v1/mcp` with a workspace-bound OAuth grant. The OS keychain entry is `smore.oauth.smore-linkedin`. **Sign out** removes the local grant. If prompted, finish revoking access under **S’more Settings → Connections → MCP and API**. With Camp’s shared sign-in, **Sign out** opens Camp account settings. Changing accounts or workspaces disconnects the previous session. Check **Automations** if Camp cannot confirm a scheduled pause.
 
 Standalone Desktop stores plaintext approvals, preferences, targeting and inbox history in the private plugin data directory. It separates workspaces, folders and sessions. With write access it copies the active session from `.opencode/smore-linkedin-{queue,settings,icp}.json` and removes the old file only after verifying every session in it. Keep any remaining copies private and out of Git. Camp keeps its managed teammate folder.
 
 The inbox cache keeps up to four sender and session combinations and 20 recent threads per combination. Saved messages appear while the plugin checks for updates. Five consecutive matching records let it reuse older pages for up to an hour. Older changes may take that long to appear. **Refresh** checks every page. Cached entries older than seven days are ignored. Signing out leaves local records on this device.
 
-The Dashboard cache keeps up to four sender, workspace and session snapshots of activity totals, campaigns, account status and LinkedIn People. Reopening Dashboard or Leads shows the saved view without fetching those records again. **Refresh** requests the latest records and replaces the saved snapshot. Entries older than seven days are ignored, and the cache stays in the plugin data directory.
+Standalone Desktop saves Dashboard activity, campaigns, account status and LinkedIn People in the private plugin data directory when you’ve granted full access. It keeps up to four snapshots, each tied to a workspace, folder, session and sender. Dashboard, Leads and Lists reuse these records for up to seven days. Choose **Refresh** to get the latest records. If a request fails, you can still see the last saved results. Camp reuses records in memory while the panel is open.
 
 ## Development
 
