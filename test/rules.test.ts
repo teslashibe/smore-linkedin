@@ -273,6 +273,7 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
   let peer!: Peer
   let routed: typeof member | null = null
   let changed!: () => void, dispose!: () => void, render!: (view: Pick<View, "dark" | "Memo">, props: Partial<PanelProps>) => Widget
+  let sidebar!: (view: Pick<View, "dark" | "Memo">) => Widget | null
   let header!: (view: { Handler(fn: () => void): () => void }, props: SessionHeaderSlotProps) => Widget | null
   const toggles: string[] = []
   let withdrawn = false, removed = false, serial = 0, generation = 1, opened = 0
@@ -347,7 +348,10 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
       editors.push(editor)
       return editor
     },
-    AddSlot(spec: { at: string; render: typeof header }) { if (spec.at === "session.header") header = spec.render },
+    AddSlot(spec: { at: string; render: typeof header }) {
+      if (spec.at === "session.header") header = spec.render
+      if (spec.at === "sidebar.section") sidebar = spec.render as unknown as typeof sidebar
+    },
     AddCommand() {}, AddPanel(spec: { render: typeof render }) { render = spec.render },
     Disposing: { Connect(fn: () => void) { dispose = fn } },
   } as unknown as WindowContext
@@ -401,7 +405,8 @@ function desktop(directory: string, limited: boolean, profile = "local-profile")
       generation++
       if (notify) for (const fn of [...listeners]) fn()
     },
-    toggles, header: (props: SessionHeaderSlotProps = {}) => header({ Handler: fn => fn }, { sessionId, directory, ...props }),
+    toggles, sidebar: (dark = false) => sidebar({ dark, Memo: (_k, _v, build) => build() ?? null }),
+    header: (props: SessionHeaderSlotProps = {}) => header({ Handler: fn => fn }, { sessionId, directory, ...props }),
     peer: () => peer, withdrawn: () => withdrawn, removed: () => removed, dispose: () => dispose(),
     route: (other: boolean) => { routed = other ? { ...member, id: "unrelated", directory: "/another", agent: "someone-else" } : member; changed() },
     sent: (name: string) => calls.filter(c => c.json.params.name === name).map(c => c.json.params.arguments) }
@@ -472,8 +477,45 @@ test("Camp uses native LinkedIn sign-in through cancellation, browser approval a
   } finally { f.dispose() }
 })
 
+test("Bundled LinkedIn waits for Camp through cold start, passive workspace and sign-out without OAuth", async () => {
+  const f = desktop("/local", false)
+  Object.assign(f.ctx.GetService("App"), { PluginOptions: () => ({ campSharedLogin: true }) })
+  let reads = 0
+  Object.assign(f.ctx.GetService("Secrets"), { GetAsync() { reads++; return null } })
+  const contracts = f.ctx.GetService("Contracts")
+  const use = contracts.Use.bind(contracts)
+  let cold = true
+  Object.assign(contracts, { Use(name: string) {
+    const handle = use(name)
+    return { ...handle, Get: () => cold ? null : handle.Get() }
+  } })
+  const setup = await loadPanel()
+  setup(f.ctx)
+  try {
+    await flush()
+    assert.equal(f.sidebar(), null)
+    assert.match(f.words(), /Sign in to S’more/)
+    assert.match(f.words(), /Choose your S’more account in Camp/)
+    assert.doesNotMatch(f.words(), /Connect through Camp/)
+    cold = false
+    for (const value of [{ workspaceId: f.workspaceId, profile: f.profile }, null]) {
+      f.changeAccount(value)
+      await flush()
+      assert.equal(f.sidebar(), null)
+      assert.match(f.words(), /Sign in to S’more/)
+      assert.match(f.words(), /Choose your S’more account in Camp/)
+      await f.press("signIn")
+    }
+    assert.equal(f.opened(), 2)
+    assert.equal(reads, 0)
+    assert.equal(f.links.length, 0)
+    assert.equal(f.calls.length, 0)
+  } finally { f.dispose() }
+})
+
 test("LinkedIn shows the current shared Camp workspace name without prompting for another login", async () => {
   const f = desktop("/local", false)
+  Object.assign(f.ctx.GetService("App"), { PluginOptions: () => ({ campSharedLogin: true }) })
   const requests = new Map<string, string>()
   const channel = {
     profile: f.profile, workspaceId: f.workspaceId, workspaceName: "North Shore", generation: 1,
@@ -494,6 +536,7 @@ test("LinkedIn shows the current shared Camp workspace name without prompting fo
   try {
     f.route(false)
     await flush()
+    assert.equal(f.sidebar(), null)
     assert.equal(f.peer().workspaceId, f.workspaceId)
     assert.ok(requests.size > 0)
     assert.equal(f.control("tab-Dashboard").selected, true)
@@ -504,6 +547,7 @@ test("LinkedIn shows the current shared Camp workspace name without prompting fo
     }
     await f.press("tab", "Settings")
     assert.match(f.words(), /North Shore/)
+    assert.ok(!f.tree().some(row => row.key === "signOut"))
     assert.ok(!f.words().includes(f.workspaceId))
     assert.equal(reads, 0)
     assert.equal(f.links.length, 0)
@@ -568,6 +612,7 @@ test("Standalone Switch workspace waits for confirmation, opens sign-in and keep
   } })
   await f.mount()
   try {
+    assert.ok(f.sidebar())
     assert.match(f.words(), /First campaign/)
     assert.doesNotMatch(f.words(), /Second campaign/)
     await f.press("tab", "Settings")

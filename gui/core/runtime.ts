@@ -73,6 +73,7 @@ type Auth = ReturnType<typeof Grant>
 type Accounts = { connect_url: string; connections: SenderChoice[] }
 type Location = { directory: string; id: string; member?: () => boolean }
 const localOptOut = new Set<string>()
+const rebindGrace = 15000
 
 function windowEditors(ctx: WindowContext) {
   return { search: ctx.CreateEditor(), leadSearch: ctx.CreateEditor(), note: ctx.CreateEditor(),
@@ -107,6 +108,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
   const api = watch(Contract(blueprint, Transport(auth, current)))
   const settings = Settings(blueprint)
   const state: Panel = {
+    campSharedLogin: app.PluginOptions?.().campSharedLogin === true,
     phase: auth.phase, authMessage: "", waiting: false, waitingForOllie: !disk, limited: false, removalFailed: false,
     workspace, settings, senders: [], canConnect: false, tools: new Set<string>(), message: "", busy: true, recording: false,
     dataDirectory: standalone && !auth.readOnly ? app.PluginDataDir() : undefined,
@@ -902,6 +904,7 @@ function session(ctx: WindowContext, blueprint: Blueprint, auth: Auth, location:
       state.filter = "All"
       return
     }
+    if (action === "campaignName" && auth.camp !== undefined) return
     if ((action === "campaign" || action === "renameList" || action === "campaignName") && state.sender && !auth.readOnly) {
       const sender = state.sender
       const before = version
@@ -1256,9 +1259,10 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
     const signal = ctx.CreateSignal<[]>()
     const team = teammate(ctx, blueprint.teammate)
     const contracts = ctx.GetService("Contracts")
-    const camp = contracts.Use<{ account: CampAccount | null; standalone?: boolean; openAccount(): void }>("camp.smore.mcp.linkedin")
+    const camp = contracts.Use<{ account: CampAccount | null; openAccount(): void }>("camp.smore.mcp.linkedin")
     const roster = contracts.Use("camp.teammates")
-    let integrated = !!roster.Get()
+    const bundled = ctx.GetService("App").PluginOptions?.().campSharedLogin === true
+    let integrated = bundled || !!roster.Get()
     function account() {
       try {
         const channel = camp.Get()
@@ -1268,7 +1272,7 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
         }
         integrated = true
         const info = channel.account
-        if (info === null && channel.standalone) return undefined
+        if (bundled && (typeof info?.sidebarRequest !== "function" || typeof info.result !== "function")) return null
         return info && text(info.profile) && text(info.workspaceId) ? info : null
       } catch { return null }
     }
@@ -1279,12 +1283,35 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
     let owner: Location | undefined
     let relay: ReturnType<typeof Relay> | undefined
     let signed = -1
+    let heldBadge = 0
+    let heldRevision = -1
+    let holdUntil = 0
     let generation = 0
     let disposed = false
     let scope = ""
     function redraw() {
       if (disposed) return
-      team.badge(active?.state.badge ?? 0)
+      const revision = auth.phase === "ready" && server.IsLocal() ? auth.revision : -1
+      if (revision !== heldRevision) {
+        heldRevision = revision
+        heldBadge = 0
+        holdUntil = 0
+      }
+      const live = active?.target.current() === true ? active : undefined
+      if (live) {
+        heldBadge = live.state.badge
+        holdUntil = 0
+      } else if (heldBadge && !holdUntil) {
+        holdUntil = Date.now() + rebindGrace
+        if (typeof task !== "undefined") task.delay(rebindGrace / 1000, () => {
+          if (!disposed && holdUntil && Date.now() >= holdUntil) {
+            heldBadge = 0
+            holdUntil = 0
+            redraw()
+          }
+        })
+      }
+      team.badge(live ? live.state.badge : holdUntil && Date.now() < holdUntil ? heldBadge : 0)
       if (auth.phase !== "ready" || !server.IsLocal()) {
         team.setup({ state: "needs_setup", code: "signed_out", summary: "Sign in to S’more and choose a workspace in Settings → S’more account." })
       } else if (active?.state.senders.length) {
@@ -1359,11 +1386,16 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
     function render(view: View, part: "panel" | "sidebar", props?: PanelProps) {
       signal.Version()
       if (active?.current()) return active.view(view, props)[part]()
+      if (part === "sidebar") return null
       return ui.text("Open a local session to review LinkedIn outreach.", { color: Tokens(view.dark).secondary })
     }
     ctx.AddPanel({ id: "main", title: blueprint.name, description: blueprint.role, icon: "speech-bubble",
       width: tokens.panel.splitWidth, render: (view, props) => render(view, "panel", props), onClose: () => active?.close() })
-    ctx.AddSlot({ id: "sidebar", at: "sidebar.section", render: view => render(view, "sidebar") })
+    ctx.AddSlot({ id: "sidebar", at: "sidebar.section", order: 26, render: view => {
+      roster.Generation?.()
+      if (integrated || roster.Get()) return null
+      return render(view, "sidebar")
+    } })
     ctx.AddSlot({ id: "header", at: "session.header", render(view, props) {
       signal.Version()
       const current = () => {
@@ -1385,7 +1417,7 @@ export function mountPlugin(blueprint: Blueprint & { teammate: Teammate }) {
       requiresSession: true, bind: "mod+alt+m", editable: true, enabled: () => !!active?.editable(), run: () => active?.dictate() })
     sessions.RoutedChanged.Connect(() => { active?.close(); route(false) })
     camp.Changed.Connect(() => { if (!disposed) auth.rebind() })
-    roster.Changed.Connect(() => { if (!disposed) auth.rebind() })
+    roster.Changed.Connect(() => { if (!disposed) { auth.rebind(); redraw() } })
     ctx.Disposing.Connect(() => { disposed = true; relay?.dispose(); active?.dispose(); team.dispose(); auth.dispose() })
     route(true)
     void auth.restore()
