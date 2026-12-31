@@ -485,6 +485,12 @@ test("LinkedIn shows the current shared Camp workspace name without prompting fo
     await flush()
     assert.equal(f.peer().workspaceId, f.workspaceId)
     assert.ok(requests.size > 0)
+    assert.equal(f.control("tab-Dashboard").selected, true)
+    for (const tab of ["Leads", "Lists", "Outreach", "Inbox", "Dashboard"]) {
+      await f.press("tab", tab)
+      assert.equal(f.control(`tab-${tab}`).selected, true)
+      assert.ok(f.tree().some(row => row.key === `page:${tab}`))
+    }
     await f.press("tab", "Settings")
     assert.match(f.words(), /North Shore/)
     assert.ok(!f.words().includes(f.workspaceId))
